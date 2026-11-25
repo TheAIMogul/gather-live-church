@@ -51,6 +51,11 @@ export function takeSentences(text: string, count: number): [taken: string, rest
 }
 
 const MAX_SOURCE = 800;
+/** A pause this long between two pieces means the second one starts a new word. */
+const REJOIN_PAUSE_MS = 800;
+const STARTS_WORD = /^[\p{L}\p{N}¿¡]/u;
+/** Ends in a letter, digit or closing punctuation: not a space, hyphen, apostrophe or opening bracket. */
+const ENDS_WORD = /[\p{L}\p{N}.,;:!?…)\]»”]$/u;
 /** If the leftover original has grown far ahead of the translation, the two have drifted. Start clean. */
 const keepBounded = (rest: string) => (rest.length > 240 ? '' : rest);
 
@@ -58,6 +63,7 @@ export class Segmenter {
   private out = '';
   private src = '';
   private lastOutAt = 0;
+  private lastClock: number | undefined;
   private lastSrcAt = 0;
   private lastLiveAt = -Infinity;
   private lastLive = '';
@@ -66,10 +72,20 @@ export class Segmenter {
   /** Milliseconds since the last translated word, or Infinity when nothing is waiting. */
   quietFor(now: number): number { return this.out.trim() ? now - this.lastOutAt : Infinity; }
 
-  pushTranslation(delta: string, now: number): void {
+  /**
+   * `clock` is OpenAI's own timestamp for the piece (elapsed_ms), when it sends one. It measures the pause
+   * in the speech itself, so it is not thrown off by the network delivering pieces late or in a bunch.
+   */
+  pushTranslation(delta: string, now: number, clock?: number): void {
     if (!delta) return;
+    // OpenAI sometimes resumes after a pause without the space that belongs before the next word
+    // ("have to" + "walk" arrives as "towalk"). Real word-pieces ("reun" + "imos") come within 0.6 seconds
+    // of each other in every recording we have, so a letter that follows a letter after a longer pause is a new word.
+    const pause = clock !== undefined && this.lastClock !== undefined ? clock - this.lastClock : now - this.lastOutAt;
+    if (pause >= REJOIN_PAUSE_MS && STARTS_WORD.test(delta) && ENDS_WORD.test(this.out)) this.out += ' ';
     this.out += delta;
     this.lastOutAt = now;
+    this.lastClock = clock;
     let split = false;
     // The speaker moved on to a new sentence without pausing: the finished part becomes its own line.
     const flowing = this.out.replace(/\s+/g, ' ').trimStart();
@@ -130,13 +146,13 @@ export class Segmenter {
   /** End the current line now, whatever state it is in. */
   flush(): void {
     const text = tidy(this.out), source = this.src;
-    this.out = ''; this.src = '';
+    this.out = ''; this.src = ''; this.lastClock = undefined;
     if (text) this.emitCommit(text, source);
     this.lastLive = '';
   }
 
   /** Drop everything without showing it. */
-  reset(): void { this.out = ''; this.src = ''; this.lastLive = ''; }
+  reset(): void { this.out = ''; this.src = ''; this.lastLive = ''; this.lastClock = undefined; }
 
   private emitCommit(translation: string, source: string): void {
     this.lastLive = '';

@@ -101,6 +101,39 @@ describe('caption segmenter', () => {
     void live;
   });
 
+  it('puts back the space OpenAI drops when it resumes after a pause', () => {
+    // Real pieces and timings recorded from OpenAI on 2026-11-25: "I felt" then, a second later, "the" with no space.
+    const { segmenter, commits } = harness({ maxChars: 120, sentencePauseMs: 450, pauseMs: 1600, throttleMs: 120, minSentenceChars: 36 });
+    const pieces: Array<[string, number]> = [['I', 0], [' felt', 405], ['the', 1400], [' Lord', 1610], [' is', 2056], [' my', 2197], [' shepherd', 2439]];
+    for (const [piece, at] of pieces) segmenter.pushTranslation(piece, at);
+    segmenter.flush();
+    expect(commits).toEqual([['I felt the Lord is my shepherd', '']]);
+  });
+
+  it('keeps real word-pieces together', () => {
+    // Also recorded: "reun" + "imos", "comp" + "as" + "ión", and "compart" + "imos" a full 0.6 seconds apart.
+    const { segmenter, commits } = harness({ maxChars: 120, sentencePauseMs: 450, pauseMs: 1600, throttleMs: 120, minSentenceChars: 36 });
+    const pieces: Array<[string, number]> = [['Nos', 0], [' reun', 200], ['imos', 400], [' y', 600], [' compart', 800], ['imos', 1400], [' comp', 1600], ['as', 1600], ['ión', 1800], [' don', 2000], ['’t', 2900]];
+    for (const [piece, at] of pieces) segmenter.pushTranslation(piece, at);
+    segmenter.flush();
+    expect(commits).toEqual([['Nos reunimos y compartimos compasión don’t', '']]);
+  });
+
+  it('measures the pause on OpenAI\'s clock when it is given, not on arrival time', () => {
+    const late = harness({ maxChars: 120, sentencePauseMs: 450, pauseMs: 1600, throttleMs: 120, minSentenceChars: 36 });
+    // The network delivered "imos" a second late, but OpenAI's clock says it followed "reun" at once.
+    late.segmenter.pushTranslation(' reun', 0, 5000);
+    late.segmenter.pushTranslation('imos', 1000, 5200);
+    late.segmenter.flush();
+    expect(late.commits).toEqual([['reunimos', '']]);
+    const bunched = harness({ maxChars: 120, sentencePauseMs: 450, pauseMs: 1600, throttleMs: 120, minSentenceChars: 36 });
+    // Two pieces arrived together, but OpenAI's clock says 1.4 seconds of speech passed between them.
+    bunched.segmenter.pushTranslation(' us', 0, 7800);
+    bunched.segmenter.pushTranslation('The', 5, 9200);
+    bunched.segmenter.flush();
+    expect(bunched.commits).toEqual([['us The', '']]);
+  });
+
   it('reports how long the speaker has been quiet', () => {
     const { segmenter } = harness();
     expect(segmenter.quietFor(1000)).toBe(Infinity);

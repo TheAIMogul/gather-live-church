@@ -24,7 +24,9 @@ Plan and mockups: reports/upgrade-plan/index.html. Branch: sunday-upgrade.
 - [ ] Bilingual reader checks the Spanish interface text and a stretch of captions
 
 ## Open
-- [ ] Words occasionally run together in captions ("hoypara", "haveto"). Not traced: could be OpenAI's stream or the caption splitter.
+- [x] Words running together in captions ("towalk", "feltthe"): traced to OpenAI's stream, which drops the space when it resumes after a pause. The app now restores it after a pause of 0.8 seconds or more. Committed, NOT yet deployed.
+- [ ] Two glued cases are not caught: one with a 0.57-second pause, and one with no pause ("Concompasión"). Real word-pieces arrive up to 0.6 seconds apart, so timing cannot tell these apart.
+- [ ] Planned hand-over to a fresh session (every 25 minutes) loses or repeats a few words when the speaker does not pause for 15 seconds. Seen in traces.
 - [ ] A throwaway church made by the deploy test exists on the live site (link name starts with deploy-check-). There is no delete yet.
 
 ## After Sunday

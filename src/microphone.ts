@@ -234,9 +234,9 @@ export class MicEngine {
 
   private onEvent(connection: Connection, raw: unknown): void {
     if (connection !== this.active || this.muted || typeof raw !== 'string') return;
-    let event: { type?: string; delta?: unknown; error?: { message?: string } };
+    let event: { type?: string; delta?: unknown; elapsed_ms?: unknown; error?: { message?: string } };
     try { event = JSON.parse(raw); } catch { return; }
-    if (event.type === 'session.output_transcript.delta' && typeof event.delta === 'string') this.segmenter.pushTranslation(event.delta, performance.now());
+    if (event.type === 'session.output_transcript.delta' && typeof event.delta === 'string') this.segmenter.pushTranslation(event.delta, performance.now(), typeof event.elapsed_ms === 'number' ? event.elapsed_ms : undefined);
     else if (event.type === 'session.input_transcript.delta' && typeof event.delta === 'string') this.segmenter.pushSource(event.delta, performance.now());
     else if (event.type === 'error') this.report('audio_error', event.error?.message || 'unknown');
   }
