@@ -15,12 +15,17 @@ Plan and mockups: reports/upgrade-plan/index.html. Branch: sunday-upgrade.
 - [x] Unit tests, server integration test, browser walk-through, live test with recorded audio
 
 ## Before Sunday
-- [ ] Micah approves previews, then deploy
-- [ ] Set the SETUP_CODE secret so strangers cannot create churches on the OpenAI account
+- [x] Deployed to church.micahberkley.com on 2026-11-25 (version 168fb43f; previous was 62919411)
+- [x] SETUP_CODE secret set (the code is in .setup-code.txt, not in git)
+- [x] Full walk-through and live translation test passed against the live site
 - [ ] Create the church on the live site (name, link name, PIN) and bookmark /<link>/screen on the projector computer
 - [ ] Two-hour run with real audio (not done: the live test ran about two minutes)
 - [ ] Rehearsal in the sanctuary with the real microphone, projector and Wi-Fi
 - [ ] Bilingual reader checks the Spanish interface text and a stretch of captions
+
+## Open
+- [ ] Words occasionally run together in captions ("hoypara", "haveto"). Not traced: could be OpenAI's stream or the caption splitter.
+- [ ] A throwaway church made by the deploy test exists on the live site (link name starts with deploy-check-). There is no delete yet.
 
 ## After Sunday
 - [ ] Each reader picks their own language (one OpenAI session per output language)
