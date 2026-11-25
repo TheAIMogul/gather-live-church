@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createRealtimeSession, interpretPhrase, OpenAIError, summarize } from '../worker/openai';
+import { classifyPhrase, createRealtimeSession, interpretPhrase, OpenAIError, summarize } from '../worker/openai';
 
 const env = { OPENAI_API_KEY: 'test-only-placeholder' };
 const phrase = { text: 'No tenemos que caminar solos.', sourceLanguage: 'es' as const, targetLanguage: 'en' as const };
@@ -19,7 +19,7 @@ describe('server-side OpenAI integration', () => {
     expect(result).toEqual({ value: 'ephemeral-example', expires_at: 1_900_000_000, model: 'gpt-realtime-translate', callUrl: 'https://api.openai.com/v1/realtime/translations/calls' });
     const [url, request] = fetchMock.mock.calls[0];
     expect(url).toBe('https://api.openai.com/v1/realtime/translations/client_secrets');
-    expect(JSON.parse(request.body)).toEqual({ expires_after: { anchor: 'created_at', seconds: 120 }, session: { model: 'gpt-realtime-translate', audio: { input: { transcription: { model: 'gpt-realtime-whisper' }, noise_reduction: { type: 'near_field' } }, output: { language: 'en' } } } });
+    expect(JSON.parse(request.body)).toEqual({ expires_after: { anchor: 'created_at', seconds: 120 }, session: { model: 'gpt-realtime-translate', audio: { input: { transcription: { model: 'gpt-realtime-whisper' }, noise_reduction: { type: 'far_field' } }, output: { language: 'en' } } } });
     expect(JSON.stringify(result)).not.toContain(env.OPENAI_API_KEY);
   });
 
@@ -85,5 +85,21 @@ describe('server-side OpenAI integration', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(await summarize(env, { segments: [{ source: 'Cuídense unos a otros.', translation: 'Care for one another.' }], language: 'en' })).toEqual({ summary: 'Care for one another.' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('picks the noise setting from where the microphone is', async () => {
+    const bodies: Array<{ session: { audio: { input: { noise_reduction: unknown } } } }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, request: { body: string }) => { bodies.push(JSON.parse(request.body)); return Response.json({ value: 'ephemeral-example', expires_at: 1_900_000_000 }); }));
+    await createRealtimeSession(env, { targetLanguage: 'es', placement: 'close' });
+    await createRealtimeSession(env, { targetLanguage: 'es', placement: 'room' });
+    await createRealtimeSession(env, { targetLanguage: 'es', placement: 'board' });
+    expect(bodies.map(body => body.session.audio.input.noise_reduction)).toEqual([{ type: 'near_field' }, { type: 'far_field' }, null]);
+  });
+
+  it('labels scripture only when a verse reference is supported, and never rewrites the caption', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(structuredOutput({ kind: 'scripture', reference: 'Salmo 23:4' })));
+    await expect(classifyPhrase(env, { source: 'Even though I walk through the darkest valley', translation: 'Aunque ande en valle de sombra de muerte' })).resolves.toEqual({ kind: 'scripture', reference: 'Salmo 23:4' });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(structuredOutput({ kind: 'scripture', reference: 'the Psalms' })));
+    await expect(classifyPhrase(env, { source: '', translation: 'Dios es bueno todo el tiempo' })).resolves.toEqual({ kind: 'speech', reference: null });
   });
 });

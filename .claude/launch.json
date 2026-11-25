@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "gather", "runtimeExecutable": "npx", "runtimeArgs": ["wrangler", "dev", "--port", "8791"], "port": 8791 }
+  ]
+}
