@@ -16,6 +16,7 @@ Plan and mockups: reports/upgrade-plan/index.html. Branch: sunday-upgrade.
 
 ## Before Sunday
 - [x] Deployed to church.micahberkley.com on 2026-11-25 (version 168fb43f; previous was 62919411)
+- [x] Caption-spacing fix deployed on 2026-11-27 (version 75a8707e; roll back to 168fb43f). Live walk-through passed afterward.
 - [x] SETUP_CODE secret set (the code is in .setup-code.txt, not in git)
 - [x] Full walk-through and live translation test passed against the live site
 - [ ] Create the church on the live site (name, link name, PIN) and bookmark /<link>/screen on the projector computer
@@ -24,10 +25,10 @@ Plan and mockups: reports/upgrade-plan/index.html. Branch: sunday-upgrade.
 - [ ] Bilingual reader checks the Spanish interface text and a stretch of captions
 
 ## Open
-- [x] Words running together in captions ("towalk", "feltthe"): traced to OpenAI's stream, which drops the space when it resumes after a pause. The app now restores it after a pause of 0.8 seconds or more. Committed, NOT yet deployed.
+- [x] Words running together in captions ("towalk", "feltthe"): traced to OpenAI's stream, which drops the space when it resumes after a pause. The app now restores it after a pause of 0.8 seconds or more. Deployed 2026-11-27.
 - [ ] Two glued cases are not caught: one with a 0.57-second pause, and one with no pause ("Concompasión"). Real word-pieces arrive up to 0.6 seconds apart, so timing cannot tell these apart.
 - [ ] Planned hand-over to a fresh session (every 25 minutes) loses or repeats a few words when the speaker does not pause for 15 seconds. Seen in traces.
-- [ ] A throwaway church made by the deploy test exists on the live site (link name starts with deploy-check-). There is no delete yet.
+- [ ] Two throwaway churches made by the deploy tests exist on the live site (link names start with deploy-check-). There is no delete yet.
 
 ## After Sunday
 - [ ] Each reader picks their own language (one OpenAI session per output language)
