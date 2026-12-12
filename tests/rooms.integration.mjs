@@ -1,219 +1,188 @@
-/** Cost-free integration checks against a running Wrangler Worker.
+/** Cost-free checks against a running Worker. No OpenAI calls are made.
  * Run: node tests/rooms.integration.mjs
- * Optional: GATHER_TEST_URL=https://your-worker.example
- * No password is needed; response bodies, cookies and scoped tokens are never logged.
+ * Optional: GATHER_TEST_URL=http://127.0.0.1:8791
+ * Each run creates one throwaway church with a random link name.
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-const base = new URL(process.env.GATHER_TEST_URL || 'http://127.0.0.1:8787');
-if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password) {
-  throw new Error('GATHER_TEST_URL must be an HTTP(S) origin without credentials.');
-}
-const origin = base.origin;
-async function request(path, { method = 'GET', body, cookie, token, headers = {} } = {}) {
-  const url = new URL(path, origin);
-  if (token) url.searchParams.set('token', token);
-  const allHeaders = { Origin: origin, ...headers };
-  if (cookie) allHeaders.Cookie = cookie;
-  if (body !== undefined) allHeaders['Content-Type'] = 'application/json';
-  let response;
-  try {
-    response = await fetch(url, {
-      method, headers: allHeaders,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      redirect: 'manual', signal: AbortSignal.timeout(10_000),
-    });
-  } catch {
-    throw new Error('Worker is unreachable. Start Wrangler at GATHER_TEST_URL before running this suite.');
+const origin = new URL(process.env.GATHER_TEST_URL || 'http://127.0.0.1:8791').origin;
+const slug = `test-${Math.random().toString(36).slice(2, 10)}`;
+const pin = '482913';
+
+/** One browser: keeps its own session cookie. */
+function browser() {
+  let cookie = '';
+  async function request(path, { method = 'GET', body } = {}) {
+    const headers = { Origin: origin };
+    if (cookie) headers.Cookie = cookie;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const response = await fetch(new URL(path, origin), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10_000) });
+    const set = response.headers.get('set-cookie');
+    if (set) cookie = set.split(';')[0];
+    return { status: response.status, data: await response.json().catch(() => ({})) };
   }
-  let data;
-  try { data = await response.json(); }
-  catch { throw new Error(`Worker returned non-JSON for an API request (HTTP ${response.status}).`); }
-  return { status: response.status, headers: response.headers, data };
+  function socket(as) {
+    const ws = new WebSocket(`${origin.replace('http', 'ws')}/api/rooms/${slug}/ws?as=${as}`, { headers: { Cookie: cookie } });
+    const messages = [];
+    ws.addEventListener('message', event => messages.push(JSON.parse(event.data)));
+    const opened = new Promise((resolve, reject) => { ws.addEventListener('open', resolve); ws.addEventListener('error', reject); });
+    const wait = async (match, label) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        const found = messages.find(match);
+        if (found) return found;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      throw new Error(`Timed out waiting for ${label}`);
+    };
+    return { ws, messages, opened, wait, send: message => ws.send(JSON.stringify(message)) };
+  }
+  return { request, socket, session: () => request('/api/config') };
 }
 
-function assertStatus(result, expected, operation) {
-  assert.equal(result.status, expected, `${operation}: unexpected HTTP status`);
-}
+test('permanent church rooms', async suite => {
+  const owner = browser(), stranger = browser(), helper = browser(), phone = browser(), thief = browser();
+  for (const each of [owner, stranger, helper, phone, thief]) assert.equal((await each.session()).status, 200);
+  const sockets = [];
 
-function assertPublicSnapshot(data, { displayToken, micToken }) {
-  assert.equal(typeof data, 'object', 'Snapshot must be an object');
-  assert.equal(Object.hasOwn(data, 'displayToken'), false, 'Scoped snapshot must not include a display credential');
-  assert.equal(Object.hasOwn(data, 'ownerHash'), false, 'Snapshot must never expose browser ownership');
-  assert.equal(Object.hasOwn(data, 'micToken'), false, 'Scoped snapshot must not include a microphone credential');
-  const serialized = JSON.stringify(data);
-  assert.equal(serialized.includes(displayToken), false, 'Scoped snapshot must not contain the display credential');
-  assert.equal(serialized.includes(micToken), false, 'Scoped snapshot must not contain the microphone credential');
-}
-
-test('Passwordless browser ownership and room role isolation', async (suite) => {
-  let cookie;
-  let room;
-  let cleanupCompleted = false;
-
-  await suite.test('opening Gather creates a protected browser session without a password', async () => {
-    const config = await request('/api/config');
-    assertStatus(config, 200, 'Read configuration');
-    assert.equal(config.data.authenticated, true);
-    assert.equal(config.data.operatorConfigured, true);
-    const setCookie = config.headers.get('set-cookie') || '';
-    assert.ok(/HttpOnly/i.test(setCookie));
-    assert.ok(/SameSite=Strict/i.test(setCookie));
-    if (base.protocol === 'https:') assert.ok(/;\s*Secure/i.test(setCookie));
-    cookie = setCookie.split(';')[0];
-    assert.ok(cookie.startsWith('gather_browser='));
-    const next = await request('/api/config', { cookie });
-    assert.equal(next.headers.get('set-cookie'), null, 'Existing browser session must remain stable');
+  await suite.test('rejects bad and reserved link names', async () => {
+    assert.equal((await owner.request('/api/churches', { method: 'POST', body: { name: 'X', slug: 'a', pin } })).status, 400);
+    assert.equal((await owner.request('/api/churches', { method: 'POST', body: { name: 'X', slug: 'setup', pin } })).status, 400);
+    assert.equal((await owner.request('/api/churches', { method: 'POST', body: { name: 'X', slug, pin: '12' } })).status, 400);
+    assert.equal((await owner.request(`/api/rooms/${slug}`)).status, 404);
   });
 
-  await suite.test('a first-time visitor can create immediately without a password or config request', async () => {
-    const created = await request('/api/rooms', { method: 'POST', body: {} });
-    assertStatus(created, 201, 'Passwordless direct creation');
-    const ownerCookie = created.headers.get('set-cookie')?.split(';')[0];
-    assert.ok(ownerCookie, 'Direct creation must remember its browser owner');
-    assert.equal(Object.hasOwn(created.data, 'ownerHash'), false);
-    const route = `/api/rooms/${created.data.id}`;
-    assertStatus(await request(route, { cookie: ownerCookie }), 200, 'Direct creator access');
-    assertStatus(await request(route, { cookie }), 401, 'Different browser access');
-    await request(`${route}/control`, { method: 'POST', cookie: ownerCookie, body: { action: 'stop' } });
+  await suite.test('creates a church once, and the link name cannot be taken twice', async () => {
+    const created = await owner.request('/api/churches', { method: 'POST', body: { name: 'Test Church', slug, pin } });
+    assert.equal(created.status, 201);
+    assert.equal(created.data.role, 'operator');
+    assert.equal(created.data.status, 'idle');
+    assert.equal(created.data.settings.churchName, 'Test Church');
+    assert.equal((await stranger.request('/api/churches', { method: 'POST', body: { name: 'Other', slug, pin: '000000' } })).status, 409);
   });
 
-  try {
-    await suite.test('operator can create a bilingual room with separate scoped credentials', async () => {
-      const created = await request('/api/rooms', { method: 'POST', cookie, body: { sourceLanguage: 'es' } });
-      assertStatus(created, 201, 'Create room');
-      room = created.data;
-      assert.ok(typeof room.id === 'string' && /^[a-f0-9-]{36}$/.test(room.id), 'Room ID must be a UUID');
-      assert.ok(typeof room.displayToken === 'string' && room.displayToken.length >= 32, 'Display credential must have sufficient length');
-      assert.ok(typeof room.micToken === 'string' && room.micToken.length >= 32, 'Microphone credential must have sufficient length');
-      assert.ok(room.displayToken !== room.micToken, 'Display and microphone credentials must differ');
-      assert.equal(room.sourceLanguage, 'es');
-      assert.equal(room.targetLanguage, 'en');
-    });
-    if (!room?.id) throw new Error('Cannot test room isolation because room creation failed.');
-    const route = `/api/rooms/${room.id}`;
+  await suite.test('anyone can read captions, and nothing private leaks', async () => {
+    const view = await stranger.request(`/api/rooms/${slug}`);
+    assert.equal(view.status, 200);
+    assert.equal(view.data.role, 'viewer');
+    const text = JSON.stringify(view.data);
+    for (const secret of ['pinHash', 'owners', 'micGrants', 'pair', 'presence']) assert.equal(text.includes(secret), false, `viewer state must not contain ${secret}`);
+  });
 
-    await suite.test('scoped readers receive state without either room credential', async () => {
-      for (const role of ['displayToken', 'micToken']) {
-        const result = await request(route, { token: room[role] });
-        assertStatus(result, 200, 'Scoped room read');
-        assertPublicSnapshot(result.data, room);
-      }
-      assertStatus(await request(route), 401, 'Anonymous room read');
-    });
+  await suite.test('a viewer cannot run the service', async () => {
+    assert.equal((await stranger.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'start' } })).status, 403);
+    assert.equal((await stranger.request(`/api/rooms/${slug}/pair`, { method: 'POST', body: {} })).status, 403);
+    assert.equal((await stranger.request(`/api/rooms/${slug}/realtime`, { method: 'POST', body: {} })).status, 403);
+    assert.equal((await stranger.request(`/api/rooms/${slug}/settings`, { method: 'PATCH', body: { churchName: 'Hacked' } })).status, 403);
+  });
 
-    await suite.test('another browser and forged ownership headers cannot control this service', async () => {
-      const other = await request('/api/config');
-      const otherCookie = other.headers.get('set-cookie').split(';')[0];
-      assertStatus(await request(route, { cookie: otherCookie }), 401, 'Another browser read');
-      assertStatus(await request(`${route}/control`, { method: 'POST', cookie: otherCookie, body: { action: 'start' } }), 401, 'Another browser control');
-      assertStatus(await request(route, { headers: { 'X-Gather-Owner': 'a'.repeat(64), 'X-Gather-Operator': 'true' } }), 401, 'Forged ownership');
-      const read = await request(route, { cookie, token: room.displayToken });
-      assertStatus(read, 200, 'Owner using display link');
-      assertPublicSnapshot(read.data, room);
-      assertStatus(await request(`${route}/control`, { method: 'POST', cookie, token: room.displayToken, body: { action: 'start' } }), 403, 'Owner display link remains read-only');
-    });
+  await suite.test('the PIN lets a second device take control, and a wrong PIN does not', async () => {
+    assert.equal((await helper.request(`/api/rooms/${slug}/claim`, { method: 'POST', body: { pin: '111111' } })).status, 403);
+    assert.equal((await helper.request(`/api/rooms/${slug}`)).data.role, 'viewer');
+    const claimed = await helper.request(`/api/rooms/${slug}/claim`, { method: 'POST', body: { pin } });
+    assert.equal(claimed.status, 200);
+    assert.equal(claimed.data.role, 'operator');
+  });
 
-    await suite.test('display credentials cannot mutate state or invoke paid OpenAI endpoints', async () => {
-      const cases = [
-        ['settings', 'PATCH', { churchName: 'Unwanted change' }],
-        ['control', 'POST', { action: 'start' }],
-        ['phrase', 'POST', { text: 'This request must never reach a model.' }],
-        ['realtime', 'POST', {}],
-        ['presence', 'POST', { connected: true, name: 'Unwanted microphone' }],
-        ['rotate', 'POST', {}],
-      ];
-      for (const [action, method, body] of cases) {
-        assertStatus(await request(`${route}/${action}`, { method, body, token: room.displayToken }), 403, `Display ${action}`);
-      }
-    });
+  await suite.test('a phone pairs with a one-time code and may start the service, nothing more', async () => {
+    const pair = await owner.request(`/api/rooms/${slug}/pair`, { method: 'POST', body: {} });
+    assert.equal(pair.status, 200);
+    assert.match(pair.data.code, /^[A-Z0-9]{10}$/);
+    assert.equal((await thief.request(`/api/rooms/${slug}/redeem`, { method: 'POST', body: { code: 'WRONGCODE1' } })).status, 403);
+    const redeemed = await phone.request(`/api/rooms/${slug}/redeem`, { method: 'POST', body: { code: pair.data.code } });
+    assert.equal(redeemed.status, 200);
+    assert.equal(redeemed.data.role, 'microphone');
+    assert.equal((await thief.request(`/api/rooms/${slug}/redeem`, { method: 'POST', body: { code: pair.data.code } })).status, 403, 'a code works once');
+    assert.equal((await phone.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'blank' } })).status, 403);
+    assert.equal((await phone.request(`/api/rooms/${slug}/settings`, { method: 'PATCH', body: { churchName: 'Phone' } })).status, 403);
+    const started = await phone.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'start' } });
+    assert.equal(started.status, 200);
+    assert.equal(started.data.status, 'live');
+  });
 
-    await suite.test('microphone credentials cannot change branding, service controls or links', async () => {
-      for (const [action, method, body] of [
-        ['settings', 'PATCH', { churchName: 'Unwanted change' }],
-        ['control', 'POST', { action: 'start' }],
-        ['rotate', 'POST', {}],
-      ]) {
-        assertStatus(await request(`${route}/${action}`, { method, body, token: room.micToken }), 403, `Microphone ${action}`);
-      }
-    });
+  await suite.test('live words reach every screen, and only the new words travel', async () => {
+    const mic = phone.socket('mic'), screen = stranger.socket('screen'), desk = owner.socket('operator');
+    sockets.push(mic, screen, desk);
+    await Promise.all([mic.opened, screen.opened, desk.opened]);
+    const first = await screen.wait(message => message.type === 'state', 'first state');
+    assert.equal(first.state.role, 'viewer');
+    const presence = await desk.wait(message => message.type === 'presence' && message.presence.screens === 1, 'big screen presence');
+    assert.equal(presence.presence.phones, 1);
 
-    await suite.test('forged internal role headers and cross-origin requests are rejected', async () => {
-      assertStatus(await request(`${route}/settings`, { method: 'PATCH', body: { churchName: 'Unwanted change' }, headers: { 'X-Gather-Operator': 'true' } }), 401, 'Forged anonymous role');
-      assertStatus(await request(`${route}/control`, { method: 'POST', body: { action: 'start' }, token: room.displayToken, headers: { 'X-Gather-Operator': 'true' } }), 403, 'Forged display role');
-      assertStatus(await request(`${route}/control`, { method: 'POST', cookie, body: { action: 'start' }, headers: { Origin: 'https://untrusted.example' } }), 403, 'Cross-origin authenticated control');
-      assertStatus(await request('/api/rooms', { method: 'POST', body: {}, headers: { Origin: 'https://untrusted.example' } }), 403, 'Cross-origin creation');
-    });
+    mic.send({ type: 'live', translation: 'No tenemos', source: 'We do not' });
+    const live = await screen.wait(message => message.type === 'live' && message.live.translation === 'No tenemos', 'live words');
+    assert.deepEqual(Object.keys(live).sort(), ['live', 'type'], 'a live update carries the line and nothing else');
 
-    await suite.test('branding persists and reaches the read-only display snapshot', async () => {
-      const patch = { churchName: 'Gather integration check', serviceName: 'Automated verification', theme: 'sage', textSize: 76, logoPosition: 'center', logoSize: 56, motion: 'gentle', showSummary: false, accentColor: '#c75c32' };
-      assertStatus(await request(`${route}/settings`, { method: 'PATCH', cookie, body: patch }), 200, 'Save branding');
-      const persisted = await request(route, { token: room.displayToken });
-      assertStatus(persisted, 200, 'Read persisted branding');
-      for (const [key, value] of Object.entries(patch)) assert.equal(persisted.data.settings[key], value, `Branding field ${key} must persist`);
-      assertPublicSnapshot(persisted.data, room);
-      assertStatus(await request(`${route}/settings`, { method: 'PATCH', cookie, body: { textSize: 999 } }), 400, 'Reject invalid settings');
-    });
+    // Lines under 28 characters are never sent for a scripture label, so this suite makes no OpenAI calls.
+    mic.send({ type: 'commit', id: 'line-1', translation: 'No caminamos solos.', source: 'We do not walk alone.' });
+    const segment = await screen.wait(message => message.type === 'segment', 'finished line');
+    assert.equal(segment.segment.translation, 'No caminamos solos.');
+    assert.equal(segment.segment.kind, 'speech');
+    mic.send({ type: 'commit', id: 'line-1', translation: 'Repeated', source: '' });
+    mic.send({ type: 'commit', id: 'line-2', translation: 'Dios está aquí.', source: '' });
+    await screen.wait(message => message.type === 'segment' && message.segment.id === 'line-2', 'second line');
+    assert.equal(screen.messages.filter(message => message.type === 'segment').length, 2, 'a re-sent line is not shown twice');
 
-    await suite.test('operator lifecycle works and unleased microphone presence is rejected', async () => {
-      const started = await request(`${route}/control`, { method: 'POST', cookie, body: { action: 'start' } });
-      assertStatus(started, 200, 'Start service');
-      assert.equal(started.data.status, 'live');
-      const presence = await request(`${route}/presence`, { method: 'POST', token: room.micToken, body: { connected: true, name: 'Integration microphone', clientId: crypto.randomUUID() } });
-      assertStatus(presence, 409, 'Unleased microphone presence');
-      const blanked = await request(`${route}/control`, { method: 'POST', cookie, body: { action: 'blank' } });
-      assert.equal(blanked.data.blank, true);
-      const unblanked = await request(`${route}/control`, { method: 'POST', cookie, body: { action: 'unblank' } });
-      assert.equal(unblanked.data.blank, false);
-      const paused = await request(`${route}/control`, { method: 'POST', cookie, body: { action: 'pause' } });
-      assertStatus(paused, 200, 'Pause service');
-      assert.equal(paused.data.status, 'paused');
-      assert.equal(paused.data.micConnected, false);
-    });
+    screen.send({ type: 'live', translation: 'From a viewer', source: '' });
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(desk.messages.some(message => message.type === 'live' && message.live.translation === 'From a viewer'), false, 'viewers cannot write captions');
+  });
 
-    await suite.test('rotation invalidates both previous scoped links and pauses the service', async () => {
-      const oldDisplay = room.displayToken;
-      const oldMicrophone = room.micToken;
-      const result = await request(`${route}/rotate`, { method: 'POST', cookie, body: {} });
-      assertStatus(result, 200, 'Rotate links');
-      room = result.data;
-      assert.ok(room.displayToken !== oldDisplay, 'Display credential must rotate');
-      assert.ok(room.micToken !== oldMicrophone, 'Microphone credential must rotate');
-      assert.equal(room.status, 'paused');
-      for (const token of [oldDisplay, oldMicrophone]) assertStatus(await request(route, { token }), 401, 'Expired scoped credential');
-      for (const token of [room.displayToken, room.micToken]) {
-        const read = await request(route, { token });
-        assertStatus(read, 200, 'Rotated scoped credential');
-        assertPublicSnapshot(read.data, room);
-      }
-    });
+  await suite.test('only the current microphone writes captions, and a line cut off by Pause still lands', async () => {
+    const [mic, screen, desk] = sockets;
+    mic.send({ type: 'mic', clientId: 'phone-1', state: 'live', name: 'Phone', level: 0.4 });
+    await desk.wait(message => message.type === 'presence' && message.presence.mic.state === 'live', 'microphone live');
+    desk.send({ type: 'commit', clientId: 'laptop-9', id: 'line-x', translation: 'From the wrong device', source: '' });
+    mic.send({ type: 'commit', clientId: 'phone-1', id: 'line-3', translation: 'Amén.', source: 'Amen.' });
+    await screen.wait(message => message.type === 'segment' && message.segment.id === 'line-3', 'line from the real microphone');
+    assert.equal(screen.messages.some(message => message.type === 'segment' && message.segment.id === 'line-x'), false);
+    mic.send({ type: 'commit', clientId: 'phone-1', id: 'line-s', translation: 'Sample from a phone', source: '', sample: true });
+    assert.equal((await owner.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'pause' } })).data.status, 'paused');
+    mic.send({ type: 'commit', clientId: 'phone-1', id: 'line-4', translation: 'Gracias.', source: 'Thank you.' });
+    await screen.wait(message => message.type === 'segment' && message.segment.id === 'line-4', 'line that was mid-sentence at Pause');
+    assert.equal(screen.messages.some(message => message.type === 'segment' && message.segment.id === 'line-s'), false, 'only the operator may play the sample');
+    assert.equal((await owner.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'resume' } })).data.status, 'live');
+  });
 
-    await suite.test('clear retains branding and resets transcript and summary state', async () => {
-      const cleared = await request(`${route}/control`, { method: 'POST', cookie, body: { action: 'clear' } });
-      assertStatus(cleared, 200, 'Clear transcript');
-      assert.deepEqual(cleared.data.segments, []);
-      assert.equal(cleared.data.summary, '');
-      assert.equal(cleared.data.summaryStale, false);
-      assert.equal(cleared.data.settings.churchName, 'Gather integration check');
-      const stopped = await request(`${route}/control`, { method: 'POST', cookie, body: { action: 'stop' } });
-      assertStatus(stopped, 200, 'Stop integration service');
-      assert.equal(stopped.data.status, 'ended');
-      cleanupCompleted = true;
-    });
+  await suite.test('a microphone that drops shows as reconnecting, and the service stays live', async () => {
+    const [mic, , desk] = sockets;
+    mic.ws.close();
+    await desk.wait(message => message.type === 'presence' && message.presence.mic.state === 'reconnecting', 'microphone reconnecting');
+    assert.equal((await owner.request(`/api/rooms/${slug}`)).data.status, 'live');
+  });
 
-    await suite.test('logout clears the browser session cookie', async () => {
-      const result = await request('/api/logout', { method: 'POST', cookie, body: {} });
-      assertStatus(result, 200, 'Logout');
-      assert.ok(/Max-Age=0/i.test(result.headers.get('set-cookie') || ''), 'Logout must expire the operator cookie');
-      assertStatus(await request(route), 401, 'Room read without the expired browser cookie');
-    });
-  } finally {
-    // No delete endpoint exists: leave only an ended, empty test room, retained for the app's normal TTL.
-    if (room?.id && cookie && !cleanupCompleted) {
-      const route = `/api/rooms/${room.id}/control`;
-      await request(route, { method: 'POST', cookie, body: { action: 'clear' } }).catch(() => {});
-      await request(route, { method: 'POST', cookie, body: { action: 'stop' } }).catch(() => {});
-    }
-  }
+  await suite.test('swapping languages does not pause, and a new service starts clean', async () => {
+    const swapped = await owner.request(`/api/rooms/${slug}/settings`, { method: 'PATCH', body: { sourceLanguage: 'es' } });
+    assert.equal(swapped.status, 200);
+    assert.equal(swapped.data.targetLanguage, 'en');
+    assert.equal(swapped.data.status, 'live');
+    assert.equal(swapped.data.segments.length, 4);
+    assert.equal((await owner.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'pause' } })).data.status, 'paused');
+    assert.equal((await owner.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'resume' } })).data.segments.length, 4, 'resume keeps the captions');
+    assert.equal((await owner.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'stop' } })).data.status, 'ended');
+    const again = await owner.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'start' } });
+    assert.equal(again.data.segments.length, 0);
+    await owner.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'stop' } });
+  });
+
+  await suite.test('a new PIN signs out every other device', async () => {
+    assert.equal((await helper.request(`/api/rooms/${slug}`)).data.role, 'operator');
+    assert.equal((await phone.request(`/api/rooms/${slug}`)).data.role, 'microphone');
+    assert.equal((await owner.request(`/api/rooms/${slug}/settings`, { method: 'PATCH', body: { pin: '774411' } })).status, 200);
+    assert.equal((await owner.request(`/api/rooms/${slug}`)).data.role, 'operator');
+    assert.equal((await helper.request(`/api/rooms/${slug}`)).data.role, 'viewer');
+    assert.equal((await phone.request(`/api/rooms/${slug}`)).data.role, 'viewer');
+    assert.equal((await helper.request(`/api/rooms/${slug}/claim`, { method: 'POST', body: { pin } })).status, 403, 'the old PIN no longer works');
+    assert.equal((await helper.request(`/api/rooms/${slug}/claim`, { method: 'POST', body: { pin: '774411' } })).data.role, 'operator');
+  });
+
+  await suite.test('wrong PINs lock PIN entry for that network', async () => {
+    let last;
+    for (let i = 0; i < 9; i++) last = await thief.request(`/api/rooms/${slug}/claim`, { method: 'POST', body: { pin: '000000' } });
+    assert.equal(last.status, 429);
+    assert.equal((await owner.request(`/api/rooms/${slug}`)).data.role, 'operator', 'a device already signed in is not affected');
+  });
+
+  for (const each of sockets) try { each.ws.close(); } catch { /* Already closed. */ }
 });

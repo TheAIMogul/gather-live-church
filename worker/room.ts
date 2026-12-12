@@ -1,13 +1,45 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Env } from './index';
-import { defaultSettings, type DisplaySettings, type RoomState } from '../shared/types';
-import { createRealtimeSession, interpretPhrase, summarize } from './openai';
+import {
+  defaultSettings, otherLanguage,
+  type ClientMessage, type Language, type Live, type MicState, type Presence, type Role,
+  type RoomState, type Segment, type ServerMessage, type Settings, type Status,
+} from '../shared/types';
+import { classifyPhrase, createRealtimeSession } from './openai';
 
-type Role = 'operator' | 'microphone' | 'display';
-type StoredRoom = RoomState & { typographyVersion?: number; ownerHash: string; displayToken: string; micToken: string; revision: number; expiresAt: number; summaryAttemptAt?: number; inputLease?: { clientId: string; until: number; generation: string } };
-const retention = 24 * 3600_000;
+type SocketKind = 'operator' | 'mic' | 'screen' | 'reader';
+interface Attachment { role: Role; kind: SocketKind; micClient?: string }
+interface Stored {
+  v: 3;
+  slug: string;
+  status: Status;
+  sourceLanguage: Language;
+  targetLanguage: Language;
+  settings: Settings;
+  blank: boolean;
+  startedAt?: number;
+  /** Hashes of the browser sessions allowed to run this church. */
+  owners: string[];
+  pinHash: string;
+  /** Browser session hash to expiry time, for phones paired as the microphone. */
+  micGrants: Record<string, number>;
+  pair?: { code: string; until: number };
+  /** Wrong PIN attempts in the last 15 minutes, with the network address they came from. */
+  pinTries: Array<{ at: number; ip: string }>;
+  /** Caption text is cleared this long after the last caption. */
+  expiresAt: number;
+}
+
+const RETENTION = 24 * 3600_000;
+const MAX_SEGMENTS = 100;
+const SNAPSHOT_SEGMENTS = 40;
+/** Readers and screens. People running the service and the microphone are always let in on top of this. */
+const MAX_VIEWERS = 2000;
+const COMMIT_GRACE = 3000;
+const MIC_SILENT_AFTER = 9_000;
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } });
 class HttpError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
+const clip = (value: unknown, max: number) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '');
 
 export async function readJson(request: Request, max = 4096): Promise<Record<string, unknown>> {
   if (Number(request.headers.get('Content-Length')) > max) throw new HttpError('Request is too large.', 413);
@@ -31,275 +63,429 @@ export async function readJson(request: Request, max = 4096): Promise<Record<str
   return result as Record<string, unknown>;
 }
 
-function settingsPatch(value: Record<string, unknown>): Partial<DisplaySettings> {
-  const result: Partial<DisplaySettings> = {};
-  for (const key of ['churchName', 'serviceName'] as const) if (key in value) {
-    if (typeof value[key] !== 'string' || value[key].length > 100) throw new HttpError('Names must be at most 100 characters.');
-    result[key] = value[key].trim();
-  }
-  for (const key of ['showOriginal', 'showSummary'] as const) if (key in value) {
-    if (typeof value[key] !== 'boolean') throw new HttpError(`${key} must be true or false.`);
-    result[key] = value[key];
-  }
-  if ('logo' in value) {
-    if (value.logo !== null && (typeof value.logo !== 'string' || value.logo.length > 700_000 || !/^data:image\/(png|jpeg|webp);base64,[a-zA-Z0-9+/=]+$/.test(value.logo))) throw new HttpError('Upload a PNG, JPEG or WebP logo under 500 KB.');
-    result.logo = value.logo as string | null;
-  }
-  if ('logoPosition' in value) {
-    if (!['left', 'center', 'right'].includes(String(value.logoPosition))) throw new HttpError('Invalid logo position.');
-    result.logoPosition = value.logoPosition as DisplaySettings['logoPosition'];
-  }
-  for (const [key, min, max] of [['logoSize', 24, 160], ['textSize', 32, 120]] as const) if (key in value) {
-    if (typeof value[key] !== 'number' || !Number.isFinite(value[key]) || value[key] < min || value[key] > max) throw new HttpError(`Invalid ${key}.`);
-    result[key] = value[key];
-  }
-  if ('theme' in value) {
-    if (!['frost', 'sage', 'night'].includes(String(value.theme))) throw new HttpError('Invalid theme.');
-    result.theme = value.theme as DisplaySettings['theme'];
-  }
-  if ('motion' in value) {
-    if (!['fluid', 'gentle', 'none'].includes(String(value.motion))) throw new HttpError('Invalid motion.');
-    result.motion = value.motion as DisplaySettings['motion'];
-  }
-  if ('accentColor' in value) {
-    if (typeof value.accentColor !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(value.accentColor)) throw new HttpError('Use a six-digit hex color.');
-    result.accentColor = value.accentColor;
-  }
-  return result;
+async function sha256(value: string): Promise<string> {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+const validPin = (pin: unknown): pin is string => typeof pin === 'string' && /^\d{6}$/.test(pin);
+function pairCode(): string {
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  return Array.from(crypto.getRandomValues(new Uint8Array(10)), byte => alphabet[byte % alphabet.length]).join('');
 }
 
 export class Room extends DurableObject<Env> {
-  private room: StoredRoom | undefined;
-  private pipeline: Promise<unknown> = Promise.resolve();
-  private pending = 0;
-  private summaryPending = false;
+  private room: Stored | undefined;
+  private segments: Segment[] = [];
+  private live: Live = { translation: '', source: '' };
+  private mic: Presence['mic'] = { state: 'off', name: '', level: 0 };
+  private micClient: string | undefined;
+  private micSeenAt = 0;
   private mintTimes: number[] = [];
+  /** A line that was mid-sentence when Pause or End was pressed may still arrive for a moment. */
+  private acceptCommitsUntil = 0;
+  /** Attempts to create a church, by network address. Only used by the one limiter instance. */
+  private createTries: Array<{ at: number; ip: string }> = [];
+  private classifying = 0;
+  private classifyChain: Promise<void> = Promise.resolve();
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    // Keep-alive pings are answered without waking this object, so thousands of readers cost nothing while idle.
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', '{"type":"pong"}'));
     ctx.blockConcurrencyWhile(async () => {
-      this.room = await ctx.storage.get<StoredRoom>('room');
-      if (this.room && !this.room.typographyVersion) {
-        if (this.room.settings.textSize === 68) this.room.settings.textSize = defaultSettings.textSize;
-        this.room.typographyVersion = 2;
-        await ctx.storage.put('room', this.room);
-      }
+      const stored = await ctx.storage.get<Stored>('room');
+      // Rooms from before permanent church links have a different shape and are not reachable any more.
+      if (stored && stored.v !== 3) { await ctx.storage.deleteAll(); return; }
+      this.room = stored;
+      this.segments = (await ctx.storage.get<Segment[]>('segments')) || [];
     });
   }
-  private role(request: Request): Role | null {
-    const token = new URL(request.url).searchParams.get('token');
-    if (!this.room) return null;
-    if (token) {
-      if (token === this.room.micToken) return 'microphone';
-      if (token === this.room.displayToken) return 'display';
-      return null;
+
+  private log(event: string, detail: Record<string, unknown> = {}): void {
+    console.log(JSON.stringify({ event, church: this.room?.slug, ...detail }));
+  }
+
+  // ---------- who is asking ----------
+  private role(request: Request): Role {
+    const session = request.headers.get('X-Gather-Owner');
+    if (!this.room || !session) return 'viewer';
+    if (this.room.owners.includes(session)) return 'operator';
+    return (this.room.micGrants[session] || 0) > Date.now() ? 'microphone' : 'viewer';
+  }
+
+  // ---------- what each screen is told ----------
+  private presence(exclude?: WebSocket): Presence {
+    let screens = 0, readers = 0, phones = 0;
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === exclude) continue;
+      const kind = (socket.deserializeAttachment() as Attachment | null)?.kind;
+      if (kind === 'screen') screens++; else if (kind === 'reader') readers++; else if (kind === 'mic') phones++;
     }
-    return this.room.ownerHash && request.headers.get('X-Gather-Owner') === this.room.ownerHash ? 'operator' : null;
+    return { screens, readers, phones, mic: this.mic };
   }
   private snapshot(role: Role): RoomState {
-    const { typographyVersion: _typographyVersion, ownerHash: _ownerHash, revision: _revision, expiresAt: _expiresAt, inputLease: _inputLease, summaryAttemptAt: _summaryAttemptAt, displayToken, micToken, ...state } = this.room!;
-    return role === 'operator' ? { ...state, displayToken, micToken } : state;
+    const room = this.room!;
+    return {
+      slug: room.slug, status: room.status, sourceLanguage: room.sourceLanguage, targetLanguage: room.targetLanguage,
+      settings: room.settings, blank: room.blank, startedAt: room.startedAt, now: Date.now(),
+      role, segments: this.segments.slice(-SNAPSHOT_SEGMENTS), live: this.live,
+      ...(role === 'viewer' ? {} : { presence: this.presence() }),
+    };
   }
-  private async save(): Promise<void> {
-    await this.ctx.storage.put('room', this.room);
-    if (this.room) await this.ctx.storage.setAlarm(Math.min(this.room.expiresAt, this.room.inputLease?.until ?? Infinity));
+  private send(socket: WebSocket, message: ServerMessage | string): void {
+    try { socket.send(typeof message === 'string' ? message : JSON.stringify(message)); } catch { /* The socket is closing. */ }
   }
-  private broadcast(): void {
-    let operatorMessage: string | undefined, viewerMessage: string | undefined;
+  /** Small messages for everyone: only the new words travel. */
+  private sendAll(message: ServerMessage): void {
+    const text = JSON.stringify(message);
+    for (const socket of this.ctx.getWebSockets()) this.send(socket, text);
+  }
+  private sendStaff(message: ServerMessage): void {
+    const text = JSON.stringify(message);
     for (const socket of this.ctx.getWebSockets()) {
-      try {
-        const role = (socket.deserializeAttachment() as { role: Role }).role;
-        if (role === 'operator') {
-          operatorMessage ??= JSON.stringify({ type: 'state', state: this.snapshot('operator') });
-          socket.send(operatorMessage);
-        } else {
-          viewerMessage ??= JSON.stringify({ type: 'state', state: this.snapshot('display') });
-          socket.send(viewerMessage);
-        }
-      }
-      catch { socket.close(1011, 'Connection unavailable'); }
+      if ((socket.deserializeAttachment() as Attachment | null)?.role !== 'viewer') this.send(socket, text);
     }
   }
-  private async changed(): Promise<void> { await this.save(); this.broadcast(); }
-  private async clearTranscript(): Promise<void> {
-    if (!this.room) return;
-    this.room.segments = []; this.room.summary = ''; this.room.summaryUpdatedAt = undefined; this.room.summaryAttemptAt = undefined; this.room.summaryStale = false;
-    this.room.revision++; this.room.expiresAt = Date.now() + retention;
-    await this.ctx.storage.setAlarm(this.room.expiresAt);
-    await this.changed();
+  /** Full state, for the rare changes that affect the whole room (start, pause, settings). */
+  private broadcastState(): void {
+    const cache = new Map<Role, string>();
+    for (const socket of this.ctx.getWebSockets()) {
+      const role = (socket.deserializeAttachment() as Attachment | null)?.role || 'viewer';
+      if (!cache.has(role)) cache.set(role, JSON.stringify({ type: 'state', state: this.snapshot(role) } satisfies ServerMessage));
+      this.send(socket, cache.get(role)!);
+    }
   }
+
+  private async save(): Promise<void> {
+    if (!this.room) return;
+    await this.ctx.storage.put('room', this.room);
+    await this.ctx.storage.setAlarm(this.room.status === 'live' ? Math.min(this.room.expiresAt, Date.now() + 10_000) : this.room.expiresAt);
+  }
+
   async fetch(request: Request): Promise<Response> {
     try { return await this.route(request); }
     catch (error) {
       const status = error instanceof HttpError ? error.status : (error as { status?: number }).status;
       const safeStatus = typeof status === 'number' && status >= 400 && status <= 599 ? status : 500;
-      const message = error instanceof HttpError || error?.constructor?.name === 'OpenAIError' ? (error as Error).message : 'The service could not complete this request. Please try again.';
-      return json({ error: message }, safeStatus);
+      const known = error instanceof HttpError || error?.constructor?.name === 'OpenAIError';
+      if (!known || safeStatus >= 500) this.log('request_failed', { path: new URL(request.url).pathname, status: safeStatus, message: (error as Error)?.message });
+      return json({ error: known ? (error as Error).message : 'The service could not complete this request. Please try again.' }, safeStatus);
     }
   }
+
   private async route(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    const parts = url.pathname.split('/');
-    const id = parts[3], action = parts[4] || '';
+    const [, , , slug, action = ''] = url.pathname.split('/');
+    const session = request.headers.get('X-Gather-Owner');
+    const hasSession = Boolean(session && /^[a-f0-9]{64}$/.test(session));
+
+    const ip = request.headers.get('X-Gather-Ip') || 'unknown';
+    if (action === 'limit' && request.method === 'POST') {
+      // One shared instance counts attempts to create a church: 5 an hour per network, 40 an hour overall.
+      const now = Date.now();
+      this.createTries = this.createTries.filter(entry => entry.at > now - 3600_000);
+      if (this.createTries.length >= 40 || this.createTries.filter(entry => entry.ip === ip).length >= 5) throw new HttpError('Too many new churches from this network. Try again in an hour.', 429);
+      this.createTries.push({ at: now, ip });
+      return json({ ok: true });
+    }
     if (action === 'create' && request.method === 'POST') {
-      const ownerHash = request.headers.get('X-Gather-Owner');
-      if (!ownerHash || !/^[a-f0-9]{64}$/.test(ownerHash)) throw new HttpError('Browser session is unavailable. Reload and try again.', 401);
-      if (this.room) throw new HttpError('This service already exists.', 409);
-      const initial = await readJson(request);
-      this.room = {
-        id, ownerHash, typographyVersion: 2, status: 'idle', mode: 'live', sourceLanguage: initial.sourceLanguage === 'en' ? 'en' : 'es',
-        targetLanguage: initial.sourceLanguage === 'en' ? 'es' : 'en', settings: { ...defaultSettings },
-        segments: [], summary: '', blank: false, micConnected: false, micName: '',
-        displayToken: crypto.randomUUID().replaceAll('-', ''), micToken: crypto.randomUUID().replaceAll('-', ''),
-        revision: 0, expiresAt: Date.now() + retention,
+      if (!hasSession) throw new HttpError('Reload the page and try again.', 401);
+      if (this.room) throw new HttpError('That link name is already taken. Try another.', 409);
+      const body = await readJson(request);
+      const churchName = clip(body.name, 70);
+      if (!churchName) throw new HttpError('Enter your church name.');
+      if (!validPin(body.pin)) throw new HttpError('Choose a 6-digit PIN.');
+      const created: Stored = {
+        v: 3, slug, status: 'idle', sourceLanguage: 'en', targetLanguage: 'es',
+        settings: { ...defaultSettings, churchName }, blank: false,
+        owners: [session!], pinHash: await sha256(`${slug}:${body.pin}`), micGrants: {}, pinTries: [],
+        expiresAt: Date.now() + RETENTION,
       };
-      await this.ctx.storage.setAlarm(this.room.expiresAt);
+      // Two people may ask for the same link name at the same moment. The first one wins.
+      if (this.room) throw new HttpError('That link name is already taken. Try another.', 409);
+      this.room = created;
       await this.save();
+      this.log('church_created');
       return json(this.snapshot('operator'), 201);
     }
-    if (!this.room) throw new HttpError('This service was not found.', 404);
+    if (!this.room) throw new HttpError('We could not find that church link.', 404);
+    const room = this.room;
     const role = this.role(request);
-    if (!role) throw new HttpError('This service link is invalid or has expired.', 401);
-    if (this.room.expiresAt <= Date.now()) await this.clearTranscript();
+
     if (request.method === 'GET' && !action) return json(this.snapshot(role));
+
     if (action === 'ws' && request.method === 'GET') {
       if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') throw new HttpError('WebSocket upgrade required.', 426);
-      if (this.ctx.getWebSockets().length >= 150) throw new HttpError('This service has reached its connection limit.', 429);
+      if (role === 'viewer' && this.ctx.getWebSockets().length >= MAX_VIEWERS) throw new HttpError('This service is full right now.', 429);
+      const asked = url.searchParams.get('as');
+      const kind: SocketKind = role === 'operator' ? 'operator' : role === 'microphone' ? 'mic' : asked === 'screen' ? 'screen' : 'reader';
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server);
-      server.serializeAttachment({ role });
-      server.send(JSON.stringify({ type: 'state', state: this.snapshot(role) }));
+      server.serializeAttachment({ role, kind } satisfies Attachment);
+      this.send(server, { type: 'state', state: this.snapshot(role) });
+      this.sendStaff({ type: 'presence', presence: this.presence() });
       return new Response(null, { status: 101, webSocket: client });
     }
-    if (role === 'display') throw new HttpError('This display link is read-only.', 403);
-    if (action === 'presence' && request.method === 'POST') {
-      const value = await readJson(request);
-      const lease = this.room.inputLease;
-      if (!lease || typeof value.clientId !== 'string' || lease.clientId !== value.clientId) throw new HttpError('This microphone is no longer the active input.', 409);
-      if (value.connected === true && this.room.status !== 'live') throw new HttpError('The service is not listening.', 409);
-      const wasConnected = this.room.micConnected, previousName = this.room.micName;
-      this.room.micConnected = value.connected === true;
-      if (this.room.micConnected) {
-        lease.until = Date.now() + 60_000;
-        this.room.micName = typeof value.name === 'string' ? value.name.slice(0, 80) : 'Microphone';
-      } else { this.room.inputLease = undefined; this.room.status = 'paused'; this.room.revision++; }
-      if (wasConnected === this.room.micConnected && previousName === this.room.micName && this.room.micConnected) await this.save();
-      else await this.changed();
-      return json(this.snapshot(role));
+
+    if (action === 'logo' && request.method === 'GET') {
+      const logo = await this.ctx.storage.get<string>('logo');
+      const match = logo?.match(/^data:(image\/(?:png|jpeg|webp));base64,(.+)$/);
+      if (!match) throw new HttpError('No logo.', 404);
+      const bytes = Uint8Array.from(atob(match[2]), character => character.charCodeAt(0));
+      return new Response(bytes, { headers: { 'Content-Type': match[1], 'Cache-Control': 'public, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff' } });
     }
-    if (action === 'realtime' && request.method === 'POST') {
-      const value = await readJson(request);
-      if (typeof value.clientId !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(value.clientId)) throw new HttpError('A microphone client ID is required.');
-      if (this.room.inputLease && this.room.inputLease.until > Date.now() && this.room.inputLease.clientId !== value.clientId) throw new HttpError('Another microphone is active. Stop it before switching input.', 409);
-      this.mintTimes = this.mintTimes.filter(time => time > Date.now() - 60_000);
-      if (this.mintTimes.length >= 6) throw new HttpError('Please wait before reconnecting the microphone.', 429);
-      this.mintTimes.push(Date.now());
-      if (this.room.status !== 'live') throw new HttpError('Start the service before connecting audio.', 409);
-      const generation = crypto.randomUUID(), revision = this.room.revision;
-      this.room.inputLease = { clientId: value.clientId, until: Date.now() + 60_000, generation };
-      await this.save();
-      try {
-        const session = await createRealtimeSession(this.env, { sourceLanguage: this.room.sourceLanguage, targetLanguage: this.room.targetLanguage, safetyIdentifier: this.room.id });
-        if (this.room.status !== 'live' || this.room.revision !== revision || this.room.inputLease?.generation !== generation) throw new HttpError('Microphone setup was cancelled.', 409);
-        return json({ ...session, clientId: value.clientId });
-      } catch (error) {
-        if (this.room.inputLease?.generation === generation) { this.room.inputLease = undefined; await this.save(); }
-        throw error;
+
+    if (action === 'claim' && request.method === 'POST') {
+      if (!hasSession) throw new HttpError('Reload the page and try again.', 401);
+      const body = await readJson(request);
+      // Wrong guesses are counted per network, so one person guessing cannot lock out the whole church.
+      // The overall cap keeps a guesser with many addresses to a pace that would take months.
+      room.pinTries = (room.pinTries || []).filter(entry => entry.at > Date.now() - 15 * 60_000);
+      if (room.pinTries.filter(entry => entry.ip === ip).length >= 8 || room.pinTries.length >= 60) throw new HttpError('Too many wrong PINs. Wait 15 minutes and try again.', 429);
+      if (!validPin(body.pin) || await sha256(`${slug}:${body.pin}`) !== room.pinHash) {
+        room.pinTries.push({ at: Date.now(), ip });
+        await this.save();
+        this.log('pin_rejected');
+        throw new HttpError('That PIN does not match.', 403);
       }
+      // The device that created the church always keeps its place; the eleven most recent others stay.
+      if (!room.owners.includes(session!)) room.owners = [room.owners[0], ...[...room.owners.slice(1), session!].slice(-11)];
+      room.pinTries = room.pinTries.filter(entry => entry.ip !== ip);
+      await this.save();
+      this.log('device_claimed');
+      return json(this.snapshot('operator'));
     }
-    if (action === 'phrase' && request.method === 'POST') {
-      if (this.room.status !== 'live') throw new HttpError('The service is not listening.', 409);
-      const value = await readJson(request, 12_000);
-      if ((role === 'microphone' || this.room.inputLease) && (!this.room.inputLease || this.room.inputLease.until < Date.now() || value.clientId !== this.room.inputLease.clientId)) throw new HttpError('This microphone is no longer the active input.', 409);
-      if (typeof value.text !== 'string' || !value.text.trim() || value.text.length > 2400) throw new HttpError('Send a phrase between 1 and 2400 characters.');
-      if (this.pending >= 6) throw new HttpError('Translation is catching up. Please wait.', 429);
-      const text = value.text.trim(), revision = this.room.revision;
-      this.pending++;
-      const work = this.pipeline.catch(() => {}).then(() => this.translate(text, revision));
-      this.pipeline = work;
-      try { await work; } finally { this.pending--; }
+
+    if (action === 'redeem' && request.method === 'POST') {
+      if (!hasSession) throw new HttpError('Reload the page and try again.', 401);
+      const body = await readJson(request);
+      if (role !== 'viewer') return json(this.snapshot(role));
+      if (!room.pair || room.pair.until < Date.now() || typeof body.code !== 'string' || body.code.toUpperCase() !== room.pair.code) {
+        throw new HttpError('This microphone code has expired. Scan the code on the computer again.', 403);
+      }
+      const now = Date.now();
+      room.micGrants = Object.fromEntries(Object.entries(room.micGrants).filter(([, until]) => until > now).slice(-5));
+      room.micGrants[session!] = now + 12 * 3600_000;
+      room.pair = undefined;
+      await this.save();
+      this.log('phone_paired');
+      return json(this.snapshot('microphone'));
+    }
+
+    if (role === 'viewer') throw new HttpError('Enter your church PIN on this device first.', 403);
+
+    if (action === 'control' && request.method === 'POST') {
+      const body = await readJson(request);
+      const act = String(body.action);
+      if (role !== 'operator' && !['start', 'pause', 'resume', 'stop'].includes(act)) throw new HttpError('Only the person running the service can do that.', 403);
+      switch (act) {
+        case 'start': case 'resume':
+          if (act === 'start' && (room.status === 'idle' || room.status === 'ended')) {
+            this.segments = []; await this.ctx.storage.put('segments', this.segments);
+            room.startedAt = Date.now(); room.blank = false;
+          }
+          room.status = 'live'; room.expiresAt = Date.now() + RETENTION; this.micSeenAt = Date.now();
+          break;
+        case 'pause': room.status = 'paused'; this.live = { translation: '', source: '' }; this.acceptCommitsUntil = Date.now() + COMMIT_GRACE; break;
+        case 'stop':
+          room.status = 'ended'; this.acceptCommitsUntil = Date.now() + COMMIT_GRACE; this.live = { translation: '', source: '' };
+          this.mic = { state: 'off', name: '', level: 0 }; this.micClient = undefined;
+          break;
+        case 'blank': room.blank = true; break;
+        case 'unblank': room.blank = false; break;
+        default: throw new HttpError('Unknown action.');
+      }
+      await this.save();
+      this.log(`service_${act}`, { by: role });
+      this.broadcastState();
       return json(this.snapshot(role));
     }
-    if (role !== 'operator') throw new HttpError('Only the operator can change this service.', 403);
+
+    if (action === 'realtime' && request.method === 'POST') {
+      if (room.status !== 'live') throw new HttpError('The service is not live.', 409);
+      this.mintTimes = this.mintTimes.filter(time => time > Date.now() - 10 * 60_000);
+      if (this.mintTimes.length >= 40) throw new HttpError('Too many reconnects. Waiting a moment.', 429);
+      this.mintTimes.push(Date.now());
+      const session = await createRealtimeSession(this.env, { targetLanguage: room.targetLanguage, placement: room.settings.micPlacement, safetyIdentifier: slug });
+      this.log('audio_session_started', { target: room.targetLanguage, placement: room.settings.micPlacement, recent: this.mintTimes.length });
+      return json({ ...session, targetLanguage: room.targetLanguage });
+    }
+
+    if (action === 'log' && request.method === 'POST') {
+      const body = await readJson(request, 2048);
+      this.log(`client_${clip(body.event, 40)}`, { detail: clip(body.detail, 300), by: role });
+      return json({ ok: true });
+    }
+
+    if (role !== 'operator') throw new HttpError('Only the person running the service can do that.', 403);
+
+    if (action === 'pair' && request.method === 'POST') {
+      room.pair = { code: pairCode(), until: Date.now() + 10 * 60_000 };
+      await this.save();
+      return json(room.pair);
+    }
+
     if (action === 'settings' && request.method === 'PATCH') {
-      const value = await readJson(request, 720_000);
-      const patch = value.settings && typeof value.settings === 'object' && !Array.isArray(value.settings) ? value.settings as Record<string, unknown> : value;
-      const nextSettings = { ...this.room.settings, ...settingsPatch(patch) };
-      if ('sourceLanguage' in value || 'targetLanguage' in value) {
-        const source = value.sourceLanguage ?? (value.targetLanguage === 'en' ? 'es' : 'en');
-        if (source !== 'en' && source !== 'es') throw new HttpError('Choose English or Spanish.');
-        if (value.targetLanguage !== undefined && value.targetLanguage !== (source === 'en' ? 'es' : 'en')) throw new HttpError('Source and target languages must differ.');
-        if (source !== this.room.sourceLanguage) {
-          this.room.sourceLanguage = source; this.room.targetLanguage = source === 'en' ? 'es' : 'en';
-          this.room.revision++; this.room.status = 'paused'; this.room.micConnected = false; this.room.inputLease = undefined;
+      const body = await readJson(request, 720_000);
+      const next: Settings = { ...room.settings };
+      if ('churchName' in body) { const name = clip(body.churchName, 70); if (!name) throw new HttpError('Enter your church name.'); next.churchName = name; }
+      if ('textSize' in body) {
+        if (typeof body.textSize !== 'number' || !(body.textSize >= 70 && body.textSize <= 140)) throw new HttpError('Choose a text size between 70 and 140.');
+        next.textSize = Math.round(body.textSize);
+      }
+      if ('showOriginal' in body) { if (typeof body.showOriginal !== 'boolean') throw new HttpError('showOriginal must be true or false.'); next.showOriginal = body.showOriginal; }
+      if ('micPlacement' in body) {
+        if (!['close', 'room', 'board'].includes(String(body.micPlacement))) throw new HttpError('Choose where the microphone is.');
+        next.micPlacement = body.micPlacement as Settings['micPlacement'];
+      }
+      if ('logo' in body) {
+        if (body.logo === null) { await this.ctx.storage.delete('logo'); next.logoVersion = 0; }
+        else if (typeof body.logo === 'string' && body.logo.length <= 700_000 && /^data:image\/(png|jpeg|webp);base64,[a-zA-Z0-9+/=]+$/.test(body.logo)) {
+          await this.ctx.storage.put('logo', body.logo); next.logoVersion = Date.now();
+        } else throw new HttpError('Upload a PNG, JPEG or WebP logo under 500 KB.');
+      }
+      if ('sourceLanguage' in body) {
+        if (body.sourceLanguage !== 'en' && body.sourceLanguage !== 'es') throw new HttpError('Choose English or Spanish.');
+        if (body.sourceLanguage !== room.sourceLanguage) {
+          // Swapping never pauses the service. The microphone opens a fresh audio session for the new language by itself.
+          room.sourceLanguage = body.sourceLanguage; room.targetLanguage = otherLanguage(body.sourceLanguage);
+          this.live = { translation: '', source: '' };
+          this.log('languages_swapped', { source: room.sourceLanguage });
         }
       }
-      this.room.settings = nextSettings;
-      await this.changed(); return json(this.snapshot(role));
-    }
-    if (action === 'control' && request.method === 'POST') {
-      const value = await readJson(request);
-      switch (value.action) {
-        case 'start': case 'resume': this.room.status = 'live'; this.room.startedAt ||= Date.now(); break;
-        case 'pause': this.room.status = 'paused'; this.room.micConnected = false; this.room.inputLease = undefined; this.room.revision++; break;
-        case 'stop': this.room.status = 'ended'; this.room.micConnected = false; this.room.inputLease = undefined; this.room.revision++; break;
-        case 'blank': this.room.blank = true; break;
-        case 'unblank': this.room.blank = false; break;
-        case 'clear': await this.clearTranscript(); return json(this.snapshot(role));
-        default: throw new HttpError('Unknown service action.');
+      let revoked = false;
+      if ('pin' in body) {
+        if (!validPin(body.pin)) throw new HttpError('Choose a 6-digit PIN.');
+        // A new PIN signs every other device out: old volunteers' laptops and any paired phone.
+        room.pinHash = await sha256(`${slug}:${body.pin}`);
+        room.owners = [session!]; room.micGrants = {}; room.pair = undefined; room.pinTries = [];
+        revoked = true;
+        this.log('pin_changed');
       }
-      await this.changed(); return json(this.snapshot(role));
-    }
-    if (action === 'rotate' && request.method === 'POST') {
-      this.room.displayToken = crypto.randomUUID().replaceAll('-', ''); this.room.micToken = crypto.randomUUID().replaceAll('-', '');
-      this.room.micConnected = false; this.room.inputLease = undefined; this.room.status = 'paused'; this.room.revision++;
-      for (const socket of this.ctx.getWebSockets()) if ((socket.deserializeAttachment() as { role: Role }).role !== 'operator') socket.close(1008, 'Service links were rotated');
-      await this.changed(); return json(this.snapshot(role));
+      room.settings = next;
+      await this.save();
+      this.broadcastState();
+      if (revoked) {
+        // Their open connections still carry the old permission, so close them. This device reconnects by itself.
+        for (const socket of this.ctx.getWebSockets()) {
+          if ((socket.deserializeAttachment() as Attachment | null)?.role !== 'viewer') try { socket.close(4001, 'PIN changed'); } catch { /* Already closed. */ }
+        }
+      }
+      return json(this.snapshot(role));
     }
     throw new HttpError('Not found.', 404);
   }
-  private async translate(text: string, revision: number): Promise<void> {
-    if (!this.room || this.room.revision !== revision || this.room.status !== 'live') return;
-    const result = await interpretPhrase(this.env, { text, sourceLanguage: this.room.sourceLanguage, targetLanguage: this.room.targetLanguage, context: this.room.segments.slice(-10) });
-    if (this.room.revision !== revision || this.room.status !== 'live') return;
-    this.room.segments.push({ id: crypto.randomUUID(), source: text, translation: result.translation, kind: result.kind, reference: result.reference, verified: result.verified, timestamp: Date.now() });
-    this.room.segments = this.room.segments.slice(-100);
-    this.room.expiresAt = Date.now() + retention;
-    await this.ctx.storage.setAlarm(this.room.expiresAt);
-    await this.changed();
-    if (!this.summaryPending && this.room.settings.showSummary && this.room.segments.length >= 3 && (!this.room.summaryAttemptAt || Date.now() - this.room.summaryAttemptAt > 30_000)) {
-      this.summaryPending = true;
-      this.room.summaryAttemptAt = Date.now();
-      await this.save();
-      this.ctx.waitUntil(this.refreshSummary(revision).finally(() => { this.summaryPending = false; }));
+
+  // ---------- live words ----------
+  async webSocketMessage(socket: WebSocket, raw: string | ArrayBuffer): Promise<void> {
+    if (raw === 'ping') { this.send(socket, '{"type":"pong"}'); return; }
+    if (typeof raw !== 'string' || raw.length > 4000 || !this.room) return;
+    const attachment = socket.deserializeAttachment() as Attachment | null;
+    if (!attachment || attachment.role === 'viewer') return;
+    let message: ClientMessage;
+    try { message = JSON.parse(raw); } catch { return; }
+    if (!message || typeof message !== 'object') return;
+    const room = this.room;
+
+    if (message.type === 'mic') {
+      const clientId = clip(message.clientId, 64);
+      const state: MicState = ['off', 'connecting', 'live', 'muted', 'reconnecting'].includes(message.state) ? message.state : 'off';
+      if (!clientId) return;
+      if (state === 'off') {
+        if (clientId !== this.micClient) return;
+        this.micClient = undefined;
+      } else {
+        if (this.micClient && this.micClient !== clientId) {
+          // The newest microphone wins. Tell the old one to stand down instead of blocking the new one.
+          for (const other of this.ctx.getWebSockets()) {
+            if ((other.deserializeAttachment() as Attachment | null)?.micClient === this.micClient) this.send(other, { type: 'replaced' });
+          }
+          this.log('microphone_replaced');
+        }
+        if (attachment.micClient !== clientId) socket.serializeAttachment({ ...attachment, micClient: clientId } satisfies Attachment);
+        this.micClient = clientId;
+      }
+      if (this.mic.state !== state) this.log('microphone_state', { state, name: clip(message.name, 80) });
+      this.micSeenAt = Date.now();
+      this.mic = { state, name: clip(message.name, 80), level: Math.max(0, Math.min(1, Number(message.level) || 0)) };
+      this.sendStaff({ type: 'presence', presence: this.presence() });
+      return;
+    }
+
+    if (message.type !== 'live' && message.type !== 'commit') return;
+    // Only the current microphone writes captions. A second device that missed being told to stand down is ignored.
+    if (!message.sample && this.micClient && message.clientId !== this.micClient) return;
+    if (message.sample && attachment.role !== 'operator') return;
+    if (room.status !== 'live' && !(message.type === 'commit' && Date.now() < this.acceptCommitsUntil)) return;
+    if (message.type === 'live') {
+      this.live = { translation: clip(message.translation, 600), source: clip(message.source, 600) };
+      this.sendAll({ type: 'live', live: this.live });
+      return;
+    }
+    if (message.type === 'commit') {
+      const id = clip(message.id, 64), translation = clip(message.translation, 800);
+      if (!id || !translation || this.segments.some(segment => segment.id === id)) return;
+      const segment: Segment = { id, source: clip(message.source, 800), translation, kind: 'speech', reference: null, timestamp: Date.now() };
+      this.segments = [...this.segments, segment].slice(-MAX_SEGMENTS);
+      this.live = { translation: '', source: '' };
+      this.sendAll({ type: 'segment', segment });
+      room.expiresAt = Date.now() + RETENTION;
+      await this.ctx.storage.put('segments', this.segments);
+      if (!message.sample) this.queueClassify(segment);
     }
   }
-  private async refreshSummary(revision: number): Promise<void> {
-    if (!this.room) return;
-    try {
-      const result = await summarize(this.env, { segments: this.room.segments.slice(-60), language: this.room.targetLanguage });
-      if (this.room.revision !== revision) return;
-      this.room.summary = result.summary; this.room.summaryUpdatedAt = Date.now(); this.room.summaryStale = false;
-    } catch { if (this.room.revision !== revision) return; this.room.summaryStale = true; }
-    await this.changed();
+
+  /** Scripture labels arrive a moment later and never hold the words back. */
+  private queueClassify(segment: Segment): void {
+    if (segment.translation.length < 28 || this.classifying >= 3) return;
+    this.classifying++;
+    const context = this.segments.slice(-6, -1).map(previous => previous.translation);
+    const work = this.classifyChain.then(async () => {
+      try {
+        const result = await classifyPhrase(this.env, { source: segment.source, translation: segment.translation, context });
+        if (result.kind === 'speech') return;
+        const target = this.segments.find(candidate => candidate.id === segment.id);
+        if (!target) return;
+        target.kind = result.kind; target.reference = result.reference;
+        await this.ctx.storage.put('segments', this.segments);
+        this.sendAll({ type: 'tag', id: target.id, kind: target.kind, reference: target.reference });
+      } catch (error) { this.log('scripture_label_failed', { message: (error as Error)?.message }); }
+      finally { this.classifying--; }
+    });
+    this.classifyChain = work;
+    this.ctx.waitUntil(work);
   }
-  webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
-    if (message === 'ping' || message === '{"type":"ping"}') { socket.send('{"type":"pong"}'); return; }
-    socket.send(JSON.stringify({ type: 'error', message: 'Use the authenticated service controls to make changes.' }));
-  }
+
   async webSocketClose(socket: WebSocket, code: number, reason: string): Promise<void> {
-    socket.close(code, reason);
+    const attachment = socket.deserializeAttachment() as Attachment | null;
+    try { socket.close(code, reason); } catch { /* Already closed. */ }
+    if (!this.room) return;
+    // The same microphone may already be back on a fresh connection; an old one closing late changes nothing.
+    const stillHere = attachment?.micClient && this.ctx.getWebSockets().some(other => other !== socket && (other.deserializeAttachment() as Attachment | null)?.micClient === attachment.micClient);
+    if (attachment?.micClient && !stillHere && attachment.micClient === this.micClient && this.room.status === 'live' && this.mic.state !== 'off') {
+      this.mic = { ...this.mic, state: 'reconnecting', level: 0 };
+      this.log('microphone_state', { state: 'reconnecting', why: 'socket_closed' });
+    }
+    this.sendStaff({ type: 'presence', presence: this.presence(socket) });
   }
   async webSocketError(socket: WebSocket): Promise<void> { await this.webSocketClose(socket, 1011, 'Connection interrupted'); }
+
   async alarm(): Promise<void> {
     if (!this.room) { await this.ctx.storage.deleteAll(); return; }
-    if (this.room.expiresAt <= Date.now()) {
-      this.room.status = 'ended'; this.room.micConnected = false; this.room.inputLease = undefined;
-      await this.clearTranscript(); await this.ctx.storage.deleteAlarm(); return;
+    const room = this.room, now = Date.now();
+    if (room.expiresAt <= now) {
+      // A day after the last caption, the words are removed. The church, its link and its settings stay.
+      this.segments = []; this.live = { translation: '', source: '' };
+      await this.ctx.storage.put('segments', this.segments);
+      if (room.status !== 'idle') { room.status = 'ended'; this.broadcastState(); }
+      room.expiresAt = now + 365 * 24 * 3600_000;
     }
-    if (this.room.inputLease && this.room.inputLease.until <= Date.now()) {
-      this.room.inputLease = undefined; this.room.micConnected = false; this.room.status = 'paused'; this.room.revision++;
-      await this.changed(); return;
+    if (room.status === 'live' && this.mic.state === 'live' && this.micSeenAt && now - this.micSeenAt > MIC_SILENT_AFTER) {
+      // The service stays live. Screens hold the last line while the microphone finds its way back.
+      this.mic = { ...this.mic, state: 'reconnecting', level: 0 };
+      this.log('microphone_state', { state: 'reconnecting', why: 'no_heartbeat' });
+      this.sendStaff({ type: 'presence', presence: this.presence() });
     }
     await this.save();
   }

@@ -10,12 +10,13 @@
     "build": "tsc --noEmit && vite build && node scripts/clean-assets.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:e2e": "node scripts/browser-smoke.mjs",
-    "test:rooms": "node tests/rooms.integration.mjs",
+    "test:e2e": "node scripts/screens.mjs",
+    "test:rooms": "node --test-force-exit tests/rooms.integration.mjs",
     "preview": "wrangler dev --port 8787",
     "deploy": "npm run build && wrangler deploy"
   },
   "dependencies": {
+    "@fontsource-variable/instrument-sans": "^5.3.0",
     "lucide-react": "^1.70.0",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",

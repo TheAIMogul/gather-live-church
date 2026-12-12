@@ -1,106 +1,103 @@
 # Gather
 
-**Every voice, together.** A warm, open-source church translation experience built for Cloudflare.
+Live captions for a church service, in English and Español. Pick the language, pick the microphone, press Start.
 
-Gather connects a computer or phone microphone to OpenAI, interprets complete phrases in context, and shares animated Spanish ↔ English captions with a separate browser or projector. Scripture references have a distinct gold treatment. Branding and operator controls live separately from the audience display.
+Gather sends a computer or phone microphone to OpenAI's realtime translation, shows the translated words on a projector as they are spoken, and lets anyone in the room read along on their own phone. It runs on Cloudflare Workers with no other servers.
 
-Current deployment: [Open Gather](https://church.micahberkley.com). No account or password is needed. Choose a microphone and language in the studio, then start a live service.
+Current deployment: [church.micahberkley.com](https://church.micahberkley.com)
 
-## What is included
+## How a Sunday goes
 
-- Operator console, live input meter, microphone selection and manual language direction.
-- Phone microphone pairing link and QR code; a separate read-only projector URL.
-- Full-screen audience view, phrase animation, reduced-motion support and original-language captions.
-- Church name, service name, logo upload/position/size, themes, text size, motion and summary controls with preview.
-- Contextual translation and scripture/paraphrase classification through OpenAI Responses.
-- Independent rolling AI summaries; pause, stop, blank, clear, and link rotation controls.
-- Automatic browser ownership, scoped microphone/display links and WebSocket room synchronization.
-- A clearly labeled browser-only design demo with sample text. Demo sharing works between tabs on the same browser, not across devices.
+1. **Once:** open Gather, name your church, choose a link name and a 6-digit PIN.
+2. **Once:** open `your-site/your-link/screen` on the projector computer and bookmark it.
+3. **Every Sunday:** open Gather, check the three green dots, press **Start preaching**. To use a phone as the microphone, choose **My phone** and scan the code.
+
+The four addresses never change:
+
+| Address | Who it is for |
+| --- | --- |
+| `/` | The person running the service |
+| `/grace` | Anyone in the room, reading along on a phone |
+| `/grace/screen` | The projector or TV |
+| `/grace/mic` | A phone paired as the microphone (opened by scanning the code) |
+
+## What it does
+
+- Translated words appear as they are spoken, not a sentence at a time.
+- A dropped connection, a sleeping phone or an unplugged microphone leads to "Reconnecting" and back to "Live" by itself. The service is never paused automatically; screens hold the last line.
+- The phone's screen is kept awake while it is the microphone.
+- Languages can be swapped mid-service without pausing.
+- Scripture is labeled with its reference a moment after the line appears. The label is a model's recognition, not a check against a Bible text.
+- The whole interface is available in English and Español.
+- A built-in sample sermon checks the projector before a service without using a microphone or OpenAI.
 
 ## Architecture
 
-The React/Vite interface is hosted using Cloudflare Workers Static Assets. A Worker assigns each service to its creating browser and serves API routes. A SQLite-backed Durable Object coordinates each service, persists branding and bounded recent text, and broadcasts updates to connected screens.
+React and Vite, served as Workers Static Assets. One SQLite-backed Durable Object per church holds its settings, the last 100 caption lines and the live connections.
 
-The microphone browser sends audio directly to OpenAI over WebRTC using a short-lived credential minted by the Worker. Source transcript deltas are buffered into phrases. The Worker interprets each phrase with recent context, then publishes stable translated text and classification to the room. Animation runs locally in the browser.
+The microphone device opens a WebRTC session to OpenAI using a short-lived credential minted by the Worker. Translated text arrives on the session's data channel (`session.output_transcript.delta`), is split into caption lines in the browser (`src/segmenter.ts`), and is sent to the Durable Object over a WebSocket. The Durable Object relays only the new words to every screen. A second model labels scripture in the background and never changes or delays the words.
 
-Current defaults, verified against official documentation during implementation:
+`src/microphone.ts` owns reliability: reconnect with backoff, wake lock, recovery when the page returns to the front, and a planned hand-over to a fresh OpenAI session every 25 minutes, because OpenAI does not document a session time limit.
 
-| Purpose | Model |
-| --- | --- |
-| Live audio translation session | `gpt-realtime-translate` |
-| Source transcript sidecar supported by that session | `gpt-realtime-whisper` |
-| Contextual phrase interpretation and rolling summary | `gpt-6-luna` |
-
-All AI processing uses OpenAI. Models are configurable through Worker environment variables. The contextual phrase pass adds latency and text-model cost to the Realtime audio session. A church rehearsal is required to evaluate real acoustic conditions and sustained performance.
+| Purpose | Default model | Override |
+| --- | --- | --- |
+| Live translation | `gpt-realtime-translate` | `OPENAI_REALTIME_MODEL` |
+| Original-language transcript | `gpt-realtime-whisper` | `OPENAI_TRANSCRIPTION_MODEL` |
+| Scripture labels | `gpt-6-luna` | `OPENAI_TEXT_MODEL` |
 
 ## Local development
 
-Requirements: Node.js 22 or later, npm, and a modern browser with WebRTC. Microphone capture requires HTTPS or localhost.
+Node.js 22 or later.
 
 ```sh
 npm ci
-cp .dev.vars.example .dev.vars
-# Fill OPENAI_API_KEY in .dev.vars.
+cp .dev.vars.example .dev.vars   # then fill in OPENAI_API_KEY
 npm run build
-npm run dev:worker
+npx wrangler dev --port 8791
 ```
 
-Open `http://localhost:8787`. For frontend hot reload, also run `npm run dev` and open the Vite URL. Vite proxies `/api` and WebSockets to the local Worker on port 8787.
+Open `http://localhost:8791`. For hot reload, also run `npm run dev`; Vite proxies `/api` to the Worker (set the proxy port in `vite.config.ts` if you change it).
 
-Without an OpenAI key, the design demo still works. Service creation is passwordless in local development and production. An automatic HttpOnly browser cookie controls ownership; keep using the same browser to manage your service.
-
-## Cloudflare deployment
-
-The repository includes `wrangler.jsonc`, static-asset routing, and the SQLite Durable Object migration. Use your own Cloudflare account:
+## Deploying
 
 ```sh
 npx wrangler login
 npm run build
 npx wrangler deploy
 npx wrangler secret put OPENAI_API_KEY
+npx wrangler secret put SETUP_CODE   # recommended, see below
 ```
 
-Secrets belong in Cloudflare Worker secrets, never in frontend code, Git, or a `VITE_` variable. Optional model overrides are `OPENAI_TEXT_MODEL`, `OPENAI_REALTIME_MODEL`, and `OPENAI_TRANSCRIPTION_MODEL`. Deployment does not require a separate server or database service.
+**Set `SETUP_CODE` on any public deployment.** Without it, anyone who finds the site can create a church and translate audio on your OpenAI account. With it, creating a church requires the code; running an existing church still needs only its PIN.
 
-To start a real service: choose the speaker language and microphone in the studio, click Start a live service. Gather opens the live display in a new tab and starts the selected microphone. Allow microphone access in the control tab if prompted. For a phone input, select Phone, click Start, scan the microphone QR code, and tap Connect microphone on the phone. Keep the phone page open. An internet-reachable HTTPS deployment allows the phone and projector to use different networks.
+Worker logs are on (`observability` in `wrangler.jsonc`). Each church logs service starts and stops, microphone state changes, reconnect reasons and OpenAI errors.
 
-## Meaning, scripture and motion
-
-The phrase interpreter uses recent source/translated phrases to resolve idioms and references. It translates the speaker's actual words; it does not replace them with an assumed Bible edition. A model-detected scripture match is **unverified**, and the interface labels it accordingly. Paraphrases remain distinguishable from quotations. Full Bible-text verification is not implemented.
-
-Completed phrases animate into place, with a slower, distinct scripture treatment. Still mode and the browser's reduced-motion preference remove animation. This is assistive translation, with measured pilot performance still to be established; the app does not claim human-interpreter accuracy.
-
-## Privacy and access
-
-- Gather does not store raw microphone audio. Audio is transmitted to OpenAI for processing.
-- Live room storage retains the latest 100 phrases plus a rolling summary. Text is automatically cleared after 24 hours without a new phrase; branding remains. Clear service text removes the current text immediately.
-- Context sent to phrase interpretation and summaries is bounded. Responses requests set `store: false`; OpenAI's applicable API data policies still apply.
-- Audience links are bearer links: anyone with the link can read that room. Microphone links also authorize audio-session creation and source-text submission. Share only with intended participants; rotate links to invalidate them.
-- The creating browser receives an HttpOnly ownership cookie. Only that browser can change branding, control the service, or rotate links. Clearing its cookies loses access; create a new service to continue. Services created before passwordless ownership must also be recreated.
-- Browser-only demo data and the operator's last room identifier are stored locally. Demo data contains sample content.
-
-## Validation
+## Checks
 
 ```sh
 npm run typecheck
-npm test
-npm run build
-npx wrangler deploy --dry-run
-node tests/rooms.integration.mjs
+npm test -- --maxWorkers=2
+node --test-force-exit tests/rooms.integration.mjs   # needs the Worker running; no OpenAI use
+node scripts/screens.mjs                              # every screen in a real browser; no OpenAI use
+node scripts/screens.mjs --live                       # also translates recorded audio through OpenAI (about two minutes of use)
 ```
 
-Room integration checks expect the local Worker running and exercise passwordless creation plus browser ownership and scoped-link isolation. `node scripts/openai-smoke.mjs` additionally exercises real OpenAI session creation, phrase interpretation and summary generation and incurs API usage. Never run live API tests with private sermon text without permission.
+`scripts/screens.mjs --live` cuts the audio connection mid-sermon, swaps languages mid-service and forces three session hand-overs, and fails if captions stop.
 
-Before use in a church, rehearse Spanish and English with a bilingual reviewer, the intended microphone, the actual projector and a long service. Mobile browser suspension, poor network connectivity, room echo, and overlapping speech can interrupt or degrade transcription.
+For a rehearsal, add `?rollover=20` to the address of the microphone device to make the 25-minute hand-over happen every 20 seconds.
 
-## Contributing and license
+## Privacy and access
 
-MIT licensed. See [CONTRIBUTING.md](CONTRIBUTING.md) and [LICENSE](LICENSE). This repository contains the application source; a public Git hosting release is separate from deploying the app.
+- Gather does not store audio. Audio goes to OpenAI for processing; OpenAI's API data policies apply.
+- Caption text is kept for the latest 100 lines and removed 24 hours after the last caption. The church, its link and its settings stay.
+- Captions are public to anyone with the church link, the same as the projector.
+- Running a service needs the church PIN on that device. Eight wrong PINs lock PIN entry for 15 minutes.
+- A phone becomes the microphone with a one-time code that expires in ten minutes. The grant lasts 12 hours.
 
-## Official references
+## Limits to know about
 
-- [OpenAI Realtime translation](https://developers.openai.com/api/docs/guides/realtime-translation)
-- [Translation client secrets](https://developers.openai.com/api/reference/resources/realtime/subresources/translations/subresources/client_secrets/methods/create)
-- [Translation server events](https://developers.openai.com/api/reference/resources/realtime/translation-server-events)
-- [Cloudflare Workers Static Assets](https://developers.cloudflare.com/workers/static-assets/binding/)
-- [Cloudflare Durable Objects](https://developers.cloudflare.com/durable-objects/)
+- The original-language line under the captions is matched to the translation by sentence, not word by word, and can lag or drift during fast, unbroken speech.
+- Translation quality depends on the audio. A feed from the sound board is better than a phone on the pulpit. Set **Where is the microphone?** in Church setup to match.
+- This is assistive captioning, not a human interpreter. Rehearse with the real microphone, projector and Wi-Fi, and have a bilingual reader check the result.
+
+MIT licensed. See [CONTRIBUTING.md](CONTRIBUTING.md) and [LICENSE](LICENSE).

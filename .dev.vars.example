@@ -3,4 +3,7 @@ DEV_MODE=true
 OPENAI_API_KEY=
 # Optional current model overrides:
 # OPENAI_TEXT_MODEL=gpt-6-luna
+# OPENAI_REALTIME_MODEL=gpt-realtime-translate
 # OPENAI_TRANSCRIPTION_MODEL=gpt-realtime-whisper
+# Recommended on any public deployment: creating a new church then requires this code.
+# SETUP_CODE=

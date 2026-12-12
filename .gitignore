@@ -11,3 +11,4 @@ playwright-report/
 output/
 *.log
 .DS_Store
+.setup-code.txt

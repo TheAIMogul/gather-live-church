@@ -1,27 +1,83 @@
 export type Language = 'en' | 'es';
-export type Theme = 'frost' | 'sage' | 'night';
-export type SessionStatus = 'idle' | 'live' | 'paused' | 'ended';
-export interface DisplaySettings {
-  churchName: string; serviceName: string; logo: string | null;
-  logoPosition: 'left' | 'center' | 'right'; logoSize: number;
-  theme: Theme; textSize: number; showOriginal: boolean; showSummary: boolean;
-  motion: 'fluid' | 'gentle' | 'none'; accentColor: string;
+export type Status = 'idle' | 'live' | 'paused' | 'ended';
+export type Role = 'operator' | 'microphone' | 'viewer';
+/** close = handheld, lapel or headset. room = phone or laptop a few feet away. board = line feed from a sound board. */
+export type MicPlacement = 'close' | 'room' | 'board';
+export type MicState = 'off' | 'connecting' | 'live' | 'muted' | 'reconnecting';
+
+export interface Settings {
+  churchName: string;
+  /** 0 means no logo. Any other value is a cache-busting version for /api/rooms/:slug/logo. */
+  logoVersion: number;
+  /** Percent of the default big-screen caption size, 70 to 140. */
+  textSize: number;
+  showOriginal: boolean;
+  micPlacement: MicPlacement;
 }
+
 export interface Segment {
-  id: string; source: string; translation: string;
-  kind: 'speech' | 'scripture' | 'paraphrase'; reference: string | null;
-  verified?: boolean; timestamp: number;
+  id: string;
+  source: string;
+  translation: string;
+  kind: 'speech' | 'scripture' | 'paraphrase';
+  reference: string | null;
+  timestamp: number;
 }
-export interface RoomState {
-  id: string; status: SessionStatus; mode: 'demo' | 'live';
-  sourceLanguage: Language; targetLanguage: Language; settings: DisplaySettings;
-  segments: Segment[]; summary: string; summaryUpdatedAt?: number; summaryStale?: boolean;
-  blank: boolean; micConnected: boolean; micName: string; startedAt?: number;
-  displayToken?: string; micToken?: string;
+
+/** The line being spoken right now. Replaced whole on every update, never appended. */
+export interface Live { translation: string; source: string; }
+
+export interface Presence {
+  screens: number;
+  readers: number;
+  /** Phones paired as a microphone and connected right now. */
+  phones: number;
+  mic: { state: MicState; name: string; level: number };
 }
-export const defaultSettings: DisplaySettings = {
-  churchName: 'Grace Community', serviceName: 'Sunday service', logo: null,
-  logoPosition: 'left', logoSize: 48, theme: 'frost', textSize: 110,
-  showOriginal: true, showSummary: true, motion: 'fluid', accentColor: '#f47342',
+
+export interface RoomMeta {
+  slug: string;
+  status: Status;
+  sourceLanguage: Language;
+  targetLanguage: Language;
+  settings: Settings;
+  blank: boolean;
+  startedAt?: number;
+  /** Server clock when this message was built, so clients can show an accurate timer. */
+  now: number;
+}
+
+export interface RoomState extends RoomMeta {
+  role: Role;
+  segments: Segment[];
+  live: Live;
+  /** Only sent to the operator and the microphone device. */
+  presence?: Presence;
+}
+
+export type ServerMessage =
+  | { type: 'state'; state: RoomState }
+  | { type: 'meta'; meta: RoomMeta }
+  | { type: 'live'; live: Live }
+  | { type: 'segment'; segment: Segment }
+  | { type: 'tag'; id: string; kind: Segment['kind']; reference: string | null }
+  | { type: 'presence'; presence: Presence }
+  | { type: 'replaced' }
+  | { type: 'pong' };
+
+export type ClientMessage =
+  | { type: 'ping' }
+  | { type: 'live'; clientId?: string; translation: string; source: string; sample?: boolean }
+  | { type: 'commit'; clientId?: string; id: string; translation: string; source: string; sample?: boolean }
+  | { type: 'mic'; clientId: string; state: MicState; name: string; level: number };
+
+export const defaultSettings: Settings = {
+  churchName: '', logoVersion: 0, textSize: 100, showOriginal: true, micPlacement: 'room',
 };
-export type RoomEvent = { type: 'state'; state: RoomState } | { type: 'error'; message: string } | { type: 'pong' };
+
+export const reservedSlugs = ['api', 'assets', 'setup', 'settings', 'display', 'mic', 'screen', 'admin', 'www', 'gather'];
+export const slugPattern = /^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])$/;
+export function slugify(name: string): string {
+  return name.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32).replace(/-+$/, '');
+}
+export const otherLanguage = (language: Language): Language => (language === 'en' ? 'es' : 'en');
