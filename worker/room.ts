@@ -3,11 +3,16 @@ import type { Env } from './index';
 import {
   defaultSettings, otherLanguage,
   type ClientMessage, type Language, type Live, type MicState, type Presence, type Role,
-  type RoomState, type Segment, type ServerMessage, type Settings, type Status,
+  type Ending, type RoomState, type Segment, type ServerMessage, type Settings, type Status,
 } from '../shared/types';
+import { endingOf, KEEP_GOING_MS, limitsFrom } from '../shared/ending';
+import { findReference, matchScore, QUOTE_THRESHOLD, referenceLabel, type Reference } from '../shared/scripture';
+import { isColor } from '../shared/theme';
+import { cleanWords, correct } from '../shared/words';
+import { verseText } from './bible';
 import { classifyPhrase, createRealtimeSession } from './openai';
 
-type SocketKind = 'operator' | 'mic' | 'screen' | 'reader';
+type SocketKind = 'operator' | 'mic' | 'screen' | 'viewer';
 interface Attachment { role: Role; kind: SocketKind; micClient?: string }
 interface Stored {
   v: 3;
@@ -18,6 +23,11 @@ interface Stored {
   settings: Settings;
   blank: boolean;
   startedAt?: number;
+  /** When the room last heard words, or someone said to keep going. */
+  lastWordsAt?: number;
+  /** When a long service is next asked whether it is still going. */
+  askAt?: number;
+  endedBy?: Ending['why'];
   /** Hashes of the browser sessions allowed to run this church. */
   owners: string[];
   pinHash: string;
@@ -33,7 +43,7 @@ interface Stored {
 const RETENTION = 24 * 3600_000;
 const MAX_SEGMENTS = 100;
 const SNAPSHOT_SEGMENTS = 40;
-/** Readers and screens. People running the service and the microphone are always let in on top of this. */
+/** Screens, and anyone else watching. People running the service and the microphone are always let in on top of this. */
 const MAX_VIEWERS = 2000;
 const COMMIT_GRACE = 3000;
 const MIC_SILENT_AFTER = 9_000;
@@ -85,17 +95,24 @@ export class Room extends DurableObject<Env> {
   private acceptCommitsUntil = 0;
   /** Attempts to create a church, by network address. Only used by the one limiter instance. */
   private createTries: Array<{ at: number; ip: string }> = [];
+  /** Whether the people running the service have been told it is about to end by itself. */
+  private warned = false;
   private classifying = 0;
   private classifyChain: Promise<void> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    // Keep-alive pings are answered without waking this object, so thousands of readers cost nothing while idle.
+    // Keep-alive pings are answered without waking this object, so open screens cost nothing while idle.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', '{"type":"pong"}'));
     ctx.blockConcurrencyWhile(async () => {
       const stored = await ctx.storage.get<Stored>('room');
       // Rooms from before permanent church links have a different shape and are not reachable any more.
       if (stored && stored.v !== 3) { await ctx.storage.deleteAll(); return; }
+      if (stored) {
+        // Churches from before the one-screen version never chose the second line; it was simply on.
+        if (!('color' in stored.settings)) (stored.settings as Settings).showOriginal = false;
+        stored.settings = { ...defaultSettings, ...stored.settings };
+      }
       this.room = stored;
       this.segments = (await ctx.storage.get<Segment[]>('segments')) || [];
     });
@@ -115,21 +132,35 @@ export class Room extends DurableObject<Env> {
 
   // ---------- what each screen is told ----------
   private presence(exclude?: WebSocket): Presence {
-    let screens = 0, readers = 0, phones = 0;
+    let screens = 0, phones = 0;
     for (const socket of this.ctx.getWebSockets()) {
       if (socket === exclude) continue;
       const kind = (socket.deserializeAttachment() as Attachment | null)?.kind;
-      if (kind === 'screen') screens++; else if (kind === 'reader') readers++; else if (kind === 'mic') phones++;
+      if (kind === 'screen') screens++; else if (kind === 'mic') phones++;
     }
-    return { screens, readers, phones, mic: this.mic };
+    return { screens, phones, mic: this.mic };
+  }
+  /** Set when nobody seems to be running this service any more. */
+  private ending(): Ending | undefined {
+    const room = this.room!, now = Date.now();
+    if (room.status !== 'live' && room.status !== 'paused') return undefined;
+    const limits = limitsFrom(this.env), started = room.startedAt || now;
+    // Paused or muted is somebody's choice, so silence says nothing about it. Only the long limit applies.
+    const chosen = room.status === 'paused' || this.mic.state === 'muted';
+    return endingOf(now, { lastWordsAt: chosen ? now : room.lastWordsAt || started, askAt: room.askAt || started + limits.longMs }, limits);
+  }
+  /** Words were heard. If a warning was up, take it down. */
+  private heard(): void {
+    this.room!.lastWordsAt = Date.now();
+    if (this.warned && !this.ending()) { this.warned = false; this.broadcastState(); }
   }
   private snapshot(role: Role): RoomState {
     const room = this.room!;
     return {
       slug: room.slug, status: room.status, sourceLanguage: room.sourceLanguage, targetLanguage: room.targetLanguage,
-      settings: room.settings, blank: room.blank, startedAt: room.startedAt, now: Date.now(),
+      settings: role === 'viewer' ? { ...room.settings, words: [] } : room.settings, blank: room.blank, startedAt: room.startedAt, now: Date.now(),
       role, segments: this.segments.slice(-SNAPSHOT_SEGMENTS), live: this.live,
-      ...(role === 'viewer' ? {} : { presence: this.presence() }),
+      ...(role === 'viewer' ? {} : { presence: this.presence(), ending: this.ending(), endedBy: room.endedBy }),
     };
   }
   private send(socket: WebSocket, message: ServerMessage | string): void {
@@ -159,7 +190,8 @@ export class Room extends DurableObject<Env> {
   private async save(): Promise<void> {
     if (!this.room) return;
     await this.ctx.storage.put('room', this.room);
-    await this.ctx.storage.setAlarm(this.room.status === 'live' ? Math.min(this.room.expiresAt, Date.now() + 10_000) : this.room.expiresAt);
+    const check = this.room.status === 'live' ? 10_000 : this.room.status === 'paused' ? 60_000 : Infinity;
+    await this.ctx.storage.setAlarm(Math.min(this.room.expiresAt, Date.now() + check));
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -218,7 +250,7 @@ export class Room extends DurableObject<Env> {
       if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') throw new HttpError('WebSocket upgrade required.', 426);
       if (role === 'viewer' && this.ctx.getWebSockets().length >= MAX_VIEWERS) throw new HttpError('This service is full right now.', 429);
       const asked = url.searchParams.get('as');
-      const kind: SocketKind = role === 'operator' ? 'operator' : role === 'microphone' ? 'mic' : asked === 'screen' ? 'screen' : 'reader';
+      const kind: SocketKind = role === 'operator' ? 'operator' : role === 'microphone' ? 'mic' : asked === 'screen' ? 'screen' : 'viewer';
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.ctx.acceptWebSocket(server);
@@ -228,10 +260,10 @@ export class Room extends DurableObject<Env> {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    if (action === 'logo' && request.method === 'GET') {
-      const logo = await this.ctx.storage.get<string>('logo');
-      const match = logo?.match(/^data:(image\/(?:png|jpeg|webp));base64,(.+)$/);
-      if (!match) throw new HttpError('No logo.', 404);
+    if ((action === 'logo' || action === 'picture') && request.method === 'GET') {
+      const image = await this.ctx.storage.get<string>(action);
+      const match = image?.match(/^data:(image\/(?:png|jpeg|webp));base64,(.+)$/);
+      if (!match) throw new HttpError('No image.', 404);
       const bytes = Uint8Array.from(atob(match[2]), character => character.charCodeAt(0));
       return new Response(bytes, { headers: { 'Content-Type': match[1], 'Cache-Control': 'public, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff' } });
     }
@@ -278,24 +310,28 @@ export class Room extends DurableObject<Env> {
     if (action === 'control' && request.method === 'POST') {
       const body = await readJson(request);
       const act = String(body.action);
-      if (role !== 'operator' && !['start', 'pause', 'resume', 'stop'].includes(act)) throw new HttpError('Only the person running the service can do that.', 403);
+      if (role !== 'operator' && !['start', 'pause', 'resume', 'stop', 'keep'].includes(act)) throw new HttpError('Only the person running the service can do that.', 403);
       switch (act) {
         case 'start': case 'resume':
           if (act === 'start' && (room.status === 'idle' || room.status === 'ended')) {
             this.segments = []; await this.ctx.storage.put('segments', this.segments);
             room.startedAt = Date.now(); room.blank = false;
+            room.askAt = room.startedAt + limitsFrom(this.env).longMs;
           }
           room.status = 'live'; room.expiresAt = Date.now() + RETENTION; this.micSeenAt = Date.now();
+          room.lastWordsAt = Date.now(); room.endedBy = undefined;
+          break;
+        case 'keep':
+          room.lastWordsAt = Date.now();
+          if (Date.now() >= (room.askAt || 0)) room.askAt = Date.now() + KEEP_GOING_MS;
           break;
         case 'pause': room.status = 'paused'; this.live = { translation: '', source: '' }; this.acceptCommitsUntil = Date.now() + COMMIT_GRACE; break;
-        case 'stop':
-          room.status = 'ended'; this.acceptCommitsUntil = Date.now() + COMMIT_GRACE; this.live = { translation: '', source: '' };
-          this.mic = { state: 'off', name: '', level: 0 }; this.micClient = undefined;
-          break;
+        case 'stop': this.finish(); break;
         case 'blank': room.blank = true; break;
         case 'unblank': room.blank = false; break;
         default: throw new HttpError('Unknown action.');
       }
+      this.warned = Boolean(this.ending());
       await this.save();
       this.log(`service_${act}`, { by: role });
       this.broadcastState();
@@ -307,8 +343,12 @@ export class Room extends DurableObject<Env> {
       this.mintTimes = this.mintTimes.filter(time => time > Date.now() - 10 * 60_000);
       if (this.mintTimes.length >= 40) throw new HttpError('Too many reconnects. Waiting a moment.', 429);
       this.mintTimes.push(Date.now());
-      const session = await createRealtimeSession(this.env, { targetLanguage: room.targetLanguage, placement: room.settings.micPlacement, safetyIdentifier: slug });
-      this.log('audio_session_started', { target: room.targetLanguage, placement: room.settings.micPlacement, recent: this.mintTimes.length });
+      // A cable from the sound board belongs to one device, so that device says so. Everything else is an open microphone.
+      const body = await readJson(request, 1024);
+      const open = room.settings.micPlacement;
+      const placement = body.board === true ? 'board' : body.board === false && open === 'board' ? 'room' : open;
+      const session = await createRealtimeSession(this.env, { targetLanguage: room.targetLanguage, placement, safetyIdentifier: slug });
+      this.log('audio_session_started', { target: room.targetLanguage, placement, recent: this.mintTimes.length });
       return json({ ...session, targetLanguage: room.targetLanguage });
     }
 
@@ -327,7 +367,7 @@ export class Room extends DurableObject<Env> {
     }
 
     if (action === 'settings' && request.method === 'PATCH') {
-      const body = await readJson(request, 720_000);
+      const body = await readJson(request, 1_700_000);
       const next: Settings = { ...room.settings };
       if ('churchName' in body) { const name = clip(body.churchName, 70); if (!name) throw new HttpError('Enter your church name.'); next.churchName = name; }
       if ('textSize' in body) {
@@ -345,6 +385,15 @@ export class Room extends DurableObject<Env> {
           await this.ctx.storage.put('logo', body.logo); next.logoVersion = Date.now();
         } else throw new HttpError('Upload a PNG, JPEG or WebP logo under 500 KB.');
       }
+      if ('picture' in body) {
+        if (body.picture === null) { await this.ctx.storage.delete('picture'); next.pictureVersion = 0; }
+        else if (typeof body.picture === 'string' && body.picture.length <= 1_600_000 && /^data:image\/(png|jpeg|webp);base64,[a-zA-Z0-9+/=]+$/.test(body.picture)) {
+          await this.ctx.storage.put('picture', body.picture); next.pictureVersion = Date.now();
+        } else throw new HttpError('Upload a PNG, JPEG or WebP picture under 1 MB.');
+      }
+      if ('color' in body) { if (!isColor(body.color)) throw new HttpError('Choose a color.'); next.color = body.color; }
+      if ('showVerses' in body) { if (typeof body.showVerses !== 'boolean') throw new HttpError('showVerses must be true or false.'); next.showVerses = body.showVerses; }
+      if ('words' in body) { const words = cleanWords(body.words); if (!words) throw new HttpError('Use up to 60 pairs of words.'); next.words = words; }
       if ('sourceLanguage' in body) {
         if (body.sourceLanguage !== 'en' && body.sourceLanguage !== 'es') throw new HttpError('Choose English or Spanish.');
         if (body.sourceLanguage !== room.sourceLanguage) {
@@ -419,24 +468,61 @@ export class Room extends DurableObject<Env> {
     if (message.sample && attachment.role !== 'operator') return;
     if (room.status !== 'live' && !(message.type === 'commit' && Date.now() < this.acceptCommitsUntil)) return;
     if (message.type === 'live') {
-      this.live = { translation: clip(message.translation, 600), source: clip(message.source, 600) };
+      this.live = { translation: correct(clip(message.translation, 600), room.settings.words), source: clip(message.source, 600) };
+      if (this.live.translation) this.heard();
       this.sendAll({ type: 'live', live: this.live });
       return;
     }
     if (message.type === 'commit') {
-      const id = clip(message.id, 64), translation = clip(message.translation, 800);
+      const id = clip(message.id, 64), translation = correct(clip(message.translation, 800), room.settings.words);
       if (!id || !translation || this.segments.some(segment => segment.id === id)) return;
       const segment: Segment = { id, source: clip(message.source, 800), translation, kind: 'speech', reference: null, timestamp: Date.now() };
       this.segments = [...this.segments, segment].slice(-MAX_SEGMENTS);
       this.live = { translation: '', source: '' };
       this.sendAll({ type: 'segment', segment });
       room.expiresAt = Date.now() + RETENTION;
+      this.heard();
       await this.ctx.storage.put('segments', this.segments);
-      if (!message.sample) this.queueClassify(segment);
+      if (room.settings.showVerses) this.lookForVerse(segment, message.sample ? clip(message.reference, 60) : undefined);
     }
   }
 
-  /** Scripture labels arrive a moment later and never hold the words back. */
+  /** Ends the service: the microphone stands down and the big screen goes back to the welcome. */
+  private finish(why?: Ending['why']): void {
+    const room = this.room!;
+    room.status = 'ended'; room.endedBy = why; this.warned = false;
+    this.acceptCommitsUntil = Date.now() + COMMIT_GRACE; this.live = { translation: '', source: '' };
+    this.mic = { state: 'off', name: '', level: 0 }; this.micClient = undefined;
+  }
+
+  // ---------- scripture ----------
+  /** Verses arrive a moment later and never hold the words back. */
+  private lookForVerse(segment: Segment, sampleReference?: string): void {
+    // "Vamos a Juan 3:16" names its verse, so no model is needed. The sample sermon names its own.
+    const named = sampleReference !== undefined ? findReference(sampleReference) : findReference(segment.translation) || findReference(segment.source);
+    if (named) this.ctx.waitUntil(this.showVerse(segment.id, named).catch(error => this.log('verse_failed', { message: (error as Error)?.message })));
+    else if (sampleReference === undefined) this.queueClassify(segment);
+  }
+  /**
+   * Shows a verse only when we can stand behind it. A quotation the model recognized has to match the printed
+   * verse word for word closely enough; a wrong verse on a church wall is far worse than none.
+   */
+  private async showVerse(id: string, reference: Reference, quoted?: string): Promise<void> {
+    const text = await verseText(this.env.ASSETS, reference);
+    if (!text || !this.room) return;
+    if (quoted !== undefined) {
+      const score = matchScore(quoted, text);
+      if (score < QUOTE_THRESHOLD) { this.log('verse_not_matched', { reference: referenceLabel(reference, 'en'), score: Math.round(score * 100) }); return; }
+    }
+    const target = this.segments.find(candidate => candidate.id === id);
+    if (!target) return;
+    const language = this.room.targetLanguage, label = referenceLabel(reference, language);
+    target.kind = 'scripture'; target.reference = label;
+    target.verse = language === 'es' ? { label, text } : { label };
+    await this.ctx.storage.put('segments', this.segments);
+    this.sendAll({ type: 'tag', id, kind: target.kind, reference: label, verse: target.verse });
+  }
+
   private queueClassify(segment: Segment): void {
     if (segment.translation.length < 28 || this.classifying >= 3) return;
     this.classifying++;
@@ -444,12 +530,9 @@ export class Room extends DurableObject<Env> {
     const work = this.classifyChain.then(async () => {
       try {
         const result = await classifyPhrase(this.env, { source: segment.source, translation: segment.translation, context });
-        if (result.kind === 'speech') return;
-        const target = this.segments.find(candidate => candidate.id === segment.id);
-        if (!target) return;
-        target.kind = result.kind; target.reference = result.reference;
-        await this.ctx.storage.put('segments', this.segments);
-        this.sendAll({ type: 'tag', id: target.id, kind: target.kind, reference: target.reference });
+        const reference = result.kind !== 'speech' && result.reference ? findReference(result.reference) : undefined;
+        // Our Bible is Spanish, so compare whichever side of the service is Spanish.
+        if (reference) await this.showVerse(segment.id, reference, this.room?.targetLanguage === 'es' ? segment.translation : segment.source);
       } catch (error) { this.log('scripture_label_failed', { message: (error as Error)?.message }); }
       finally { this.classifying--; }
     });
@@ -459,7 +542,8 @@ export class Room extends DurableObject<Env> {
 
   async webSocketClose(socket: WebSocket, code: number, reason: string): Promise<void> {
     const attachment = socket.deserializeAttachment() as Attachment | null;
-    try { socket.close(code, reason); } catch { /* Already closed. */ }
+    // A plain close() arrives as 1005, which may not be sent back. Without an answer the browser waits ten seconds and calls it a drop.
+    try { socket.close(code === 1005 || code === 1006 ? 1000 : code, reason); } catch { /* Already closed. */ }
     if (!this.room) return;
     // The same microphone may already be back on a fresh connection; an old one closing late changes nothing.
     const stillHere = attachment?.micClient && this.ctx.getWebSockets().some(other => other !== socket && (other.deserializeAttachment() as Attachment | null)?.micClient === attachment.micClient);
@@ -486,6 +570,16 @@ export class Room extends DurableObject<Env> {
       this.mic = { ...this.mic, state: 'reconnecting', level: 0 };
       this.log('microphone_state', { state: 'reconnecting', why: 'no_heartbeat' });
       this.sendStaff({ type: 'presence', presence: this.presence() });
+    }
+    const ending = this.ending();
+    if (ending && ending.at <= now) {
+      this.finish(ending.why);
+      this.log('service_ended_by_itself', { why: ending.why });
+      this.broadcastState();
+    } else if (Boolean(ending) !== this.warned) {
+      this.warned = Boolean(ending);
+      if (ending) this.log('service_ending_soon', { why: ending.why });
+      this.broadcastState();
     }
     await this.save();
   }

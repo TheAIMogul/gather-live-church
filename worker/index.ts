@@ -13,6 +13,9 @@ export interface Env {
   OPENAI_TRANSCRIPTION_MODEL?: string;
   /** Optional. When set, creating a new church requires this code, so strangers cannot use your OpenAI account. */
   SETUP_CODE?: string;
+  /** Optional. Minutes without a word before a forgotten service is warned about, and minutes before a very long one is asked about. */
+  QUIET_MINUTES?: string;
+  LONG_MINUTES?: string;
   DEV_MODE?: string;
 }
 
@@ -93,7 +96,7 @@ export default {
       if (env.SETUP_CODE && !(await sameSecret(String(body.setupCode || ''), env.SETUP_CODE))) return json({ error: 'That setup code does not match.' }, 403);
       return withSession(await forward(slug, '/create', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: body.name, pin: body.pin }) }));
     }
-    const match = url.pathname.match(/^\/api\/rooms\/([a-z0-9-]{3,32})(\/(?:ws|logo|claim|redeem|control|realtime|log|pair|settings))?$/);
+    const match = url.pathname.match(/^\/api\/rooms\/([a-z0-9-]{3,32})(\/(?:ws|logo|picture|claim|redeem|control|realtime|log|pair|settings))?$/);
     if (!match || !validSlug(match[1])) return json({ error: 'Not found.' }, 404);
     return withSession(await forward(match[1], match[2] || ''));
   },

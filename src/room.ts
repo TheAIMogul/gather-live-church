@@ -27,13 +27,13 @@ function reduce(state: RoomState | null, message: ServerMessage): RoomState | nu
     case 'segment':
       if (state.segments.some(segment => segment.id === message.segment.id)) return { ...state, live: { translation: '', source: '' } };
       return { ...state, segments: [...state.segments, message.segment].slice(-100), live: { translation: '', source: '' } };
-    case 'tag': return { ...state, segments: state.segments.map(segment => segment.id === message.id ? { ...segment, kind: message.kind, reference: message.reference } : segment) };
+    case 'tag': return { ...state, segments: state.segments.map(segment => segment.id === message.id ? { ...segment, kind: message.kind, reference: message.reference, verse: message.verse } : segment) };
     case 'presence': return { ...state, presence: message.presence };
     default: return state;
   }
 }
 
-export function useRoom(slug: string | undefined, as: 'operator' | 'mic' | 'screen' | 'reader'): RoomHandle {
+export function useRoom(slug: string | undefined, as: 'operator' | 'mic' | 'screen' | 'viewer'): RoomHandle {
   const [state, setState] = useState<RoomState | null>(null);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<RoomError>('');
@@ -59,9 +59,12 @@ export function useRoom(slug: string | undefined, as: 'operator' | 'mic' | 'scre
       let heard = Date.now(), gone = false;
       const dropped = () => {
         if (gone) return;
-        gone = true; clearInterval(ping); setConnected(false);
+        gone = true; clearInterval(ping);
+        // A connection we replaced can say goodbye after the new one is up. That is not a drop.
+        if (closed) return;
+        setConnected(false);
         if (socket.current === ws) socket.current = null;
-        if (!closed) timer = setTimeout(connect, Math.min(500 * 2 ** attempt++, 8000));
+        timer = setTimeout(connect, Math.min(500 * 2 ** attempt++, 8000));
       };
       ws.onopen = () => {
         attempt = 0; heard = Date.now(); setConnected(true); setError('');

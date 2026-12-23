@@ -38,6 +38,8 @@ export class MicEngine {
   private epoch = 0;
   private releases = 0;
   private stream?: MediaStream;
+  /** Which input, opened which way, the current stream is. */
+  private opened = '';
   private audio?: AudioContext;
   private active?: Connection;
   private generation = 0;
@@ -55,7 +57,8 @@ export class MicEngine {
 
   /** Ask for the microphone. Call this from a tap, before the service is started, so a refusal changes nothing. */
   async prepare(): Promise<void> {
-    if (this.stream?.getAudioTracks().some(track => track.readyState === 'live')) return;
+    const opening = `${this.config.placement === 'board'}:${this.config.deviceId}`;
+    if (opening === this.opened && this.stream?.getAudioTracks().some(track => track.readyState === 'live')) return;
     if (!navigator.mediaDevices?.getUserMedia) throw new Error('This browser cannot use a microphone here. Open Gather in Safari or Chrome over https.');
     const processed = this.config.placement !== 'board';
     const audio = (deviceId?: string): MediaTrackConstraints => ({
@@ -76,7 +79,7 @@ export class MicEngine {
       throw new Error('The microphone was turned off.');
     }
     this.releaseStream(false);
-    this.stream = stream;
+    this.stream = stream; this.opened = opening;
     const track = stream.getAudioTracks()[0];
     this.name = isPhone() ? 'Phone' : (track?.label || 'Microphone').replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i, '');
     track.onended = () => { if (this.stream === stream) void this.recoverMicrophone(); };
@@ -163,7 +166,7 @@ export class MicEngine {
     clearTimeout(this.timers.retry);
     const previous = this.active && !this.active.closed ? this.active : undefined;
     try {
-      const session = await api<RealtimeSession>(roomPath(this.config.slug, '/realtime'), { method: 'POST', body: '{}', signal: AbortSignal.timeout(10_000) });
+      const session = await api<RealtimeSession>(roomPath(this.config.slug, '/realtime'), { method: 'POST', body: JSON.stringify({ board: this.config.placement === 'board' }), signal: AbortSignal.timeout(10_000) });
       if (generation !== this.generation || !this.wanted) return;
       const next = await this.open(session);
       if (generation !== this.generation || !this.wanted) { this.close(next); return; }
