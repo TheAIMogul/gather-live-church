@@ -53,7 +53,7 @@ try {
   await page.getByRole('button', { name: 'Start preaching' }).waitFor();
   if (spoken === 'es') await page.getByLabel("I'm speaking").selectOption('es');
   await page.getByRole('button', { name: 'Start preaching' }).click();
-  await page.locator('.now').waitFor({ timeout: 40000 });
+  await page.locator('.stage-tv .roll-body').waitFor({ timeout: 40000 });
   if (process.env.CUT) {
     // Cut the audio connection every few seconds, so each new session starts in the middle of a sentence.
     for (let elapsed = 0; elapsed < seconds; elapsed += Number(process.env.CUT)) {

@@ -1,6 +1,7 @@
 {
   "version": "0.0.1",
   "configurations": [
-    { "name": "gather", "runtimeExecutable": "npx", "runtimeArgs": ["wrangler", "dev", "--port", "8791"], "port": 8791 }
+    { "name": "gather", "runtimeExecutable": "npx", "runtimeArgs": ["wrangler", "dev", "--port", "8791"], "port": 8791 },
+    { "name": "gather-quiet", "runtimeExecutable": "npx", "runtimeArgs": ["wrangler", "dev", "--port", "8792", "--inspector-port", "9331", "--persist-to", ".wrangler/quiet-state", "--var", "QUIET_MINUTES:0.1"], "port": 8792 }
   ]
 }

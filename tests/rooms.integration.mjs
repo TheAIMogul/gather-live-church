@@ -145,6 +145,48 @@ test('permanent church rooms', async suite => {
     assert.equal((await owner.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'resume' } })).data.status, 'live');
   });
 
+  await suite.test('the look of the big screen is saved, checked, and sent to every screen', async () => {
+    const save = body => owner.request(`/api/rooms/${slug}/settings`, { method: 'PATCH', body });
+    assert.equal((await owner.request(`/api/rooms/${slug}`)).data.settings.showOriginal, false, 'the second line starts off');
+    assert.equal((await save({ color: 'wine' })).data.settings.color, 'wine');
+    assert.equal((await save({ color: '#5b1230' })).status, 200);
+    for (const color of ['red;}body{', 'toString', 7]) assert.equal((await save({ color })).status, 400);
+    assert.equal((await save({ showVerses: 'yes' })).status, 400);
+    const picture = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    assert.ok((await save({ picture })).data.settings.pictureVersion > 0);
+    const shown = await fetch(new URL(`/api/rooms/${slug}/picture`, origin));
+    assert.equal(shown.headers.get('content-type'), 'image/png');
+    assert.equal((await save({ picture: 'data:text/html;base64,PGI+' })).status, 400);
+    assert.equal((await save({ picture: null })).data.settings.pictureVersion, 0);
+    assert.equal((await fetch(new URL(`/api/rooms/${slug}/picture`, origin))).status, 404);
+  });
+
+  await suite.test('a name the translator gets wrong is fixed on the way to the screen', async () => {
+    const [mic, screen] = sockets;
+    assert.equal((await owner.request(`/api/rooms/${slug}/settings`, { method: 'PATCH', body: { words: [{ heard: 'pastor Mica', shown: 'pastor Micah' }] } })).data.settings.words.length, 1);
+    mic.send({ type: 'live', clientId: 'phone-1', translation: 'Aquí está el pastor Mica', source: '' });
+    await screen.wait(message => message.type === 'live' && message.live.translation === 'Aquí está el pastor Micah', 'corrected live words');
+    assert.equal((await stranger.request(`/api/rooms/${slug}`)).data.settings.words.length, 0, 'the list itself stays with the people running the service');
+  });
+
+  await suite.test('an announced verse comes up from the real Bible text', async () => {
+    const [mic, screen] = sockets;
+    mic.send({ type: 'commit', clientId: 'phone-1', id: 'verse-1', translation: 'Vamos a Juan 3:16.', source: 'Turn to John 3:16.' });
+    const tag = await screen.wait(message => message.type === 'tag' && message.id === 'verse-1', 'the verse');
+    assert.equal(tag.verse.label, 'Juan 3:16');
+    assert.match(tag.verse.text, /^Porque de tal manera amó Dios al mundo/);
+    mic.send({ type: 'commit', clientId: 'phone-1', id: 'verse-2', translation: 'Vamos a Juan 3:99.', source: '' });
+    mic.send({ type: 'commit', clientId: 'phone-1', id: 'verse-3', translation: 'Nos vemos a las 10:30.', source: '' });
+    await screen.wait(message => message.type === 'segment' && message.segment.id === 'verse-3', 'the line after');
+    await new Promise(resolve => setTimeout(resolve, 400));
+    assert.equal(screen.messages.filter(message => message.type === 'tag').length, 1, 'no verse for one that does not exist, or for a clock time');
+    await owner.request(`/api/rooms/${slug}/settings`, { method: 'PATCH', body: { showVerses: false } });
+    mic.send({ type: 'commit', clientId: 'phone-1', id: 'verse-4', translation: 'Vamos a Juan 3:16.', source: '' });
+    await screen.wait(message => message.type === 'segment' && message.segment.id === 'verse-4', 'the line with verses off');
+    await new Promise(resolve => setTimeout(resolve, 400));
+    assert.equal(screen.messages.filter(message => message.type === 'tag').length, 1, 'verses can be turned off');
+  });
+
   await suite.test('a microphone that drops shows as reconnecting, and the service stays live', async () => {
     const [mic, , desk] = sockets;
     mic.ws.close();
@@ -157,9 +199,9 @@ test('permanent church rooms', async suite => {
     assert.equal(swapped.status, 200);
     assert.equal(swapped.data.targetLanguage, 'en');
     assert.equal(swapped.data.status, 'live');
-    assert.equal(swapped.data.segments.length, 4);
+    assert.equal(swapped.data.segments.length, 8);
     assert.equal((await owner.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'pause' } })).data.status, 'paused');
-    assert.equal((await owner.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'resume' } })).data.segments.length, 4, 'resume keeps the captions');
+    assert.equal((await owner.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'resume' } })).data.segments.length, 8, 'resume keeps the captions');
     assert.equal((await owner.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'stop' } })).data.status, 'ended');
     const again = await owner.request(`/api/rooms/${slug}/control`, { method: 'POST', body: { action: 'start' } });
     assert.equal(again.data.segments.length, 0);
@@ -185,4 +227,47 @@ test('permanent church rooms', async suite => {
   });
 
   for (const each of sockets) try { each.ws.close(); } catch { /* Already closed. */ }
+});
+
+/** Needs a Worker with a tiny limit: npx wrangler dev --port 8792 --persist-to .wrangler/quiet-state --var QUIET_MINUTES:0.1, then GATHER_QUIET_TEST=1.
+ * The two checks use a church each, so they run at the same time. */
+test('a forgotten service', { skip: !process.env.GATHER_QUIET_TEST, concurrency: true }, async suite => {
+  async function church() {
+    const owner = browser(), room = `quiet-${Math.random().toString(36).slice(2, 10)}`;
+    await owner.session();
+    assert.equal((await owner.request('/api/churches', { method: 'POST', body: { name: 'Quiet Church', slug: room, pin } })).status, 201);
+    const read = async () => (await owner.request(`/api/rooms/${room}`)).data;
+    const until = async (match, label) => {
+      const deadline = Date.now() + 45_000;
+      while (Date.now() < deadline) {
+        const data = await read();
+        if (match(data)) return data;
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      throw new Error(`Timed out waiting for ${label}`);
+    };
+    return { read, until, control: action => owner.request(`/api/rooms/${room}/control`, { method: 'POST', body: { action } }) };
+  }
+  await Promise.all([
+    suite.test('warns, listens to Keep going, then ends by itself', async () => {
+      const { until, control } = await church();
+      assert.equal((await control('start')).data.ending, undefined);
+      assert.equal((await until(data => data.ending, 'the warning')).ending.why, 'quiet');
+      assert.equal((await control('keep')).data.ending, undefined, 'Keep going takes the warning down');
+      const ended = await until(data => data.status === 'ended', 'the end');
+      assert.equal(ended.endedBy, 'quiet');
+      assert.equal((await control('start')).data.endedBy, undefined);
+      await control('stop');
+    }),
+    suite.test('is never cut short by a pause somebody chose', async () => {
+      const { read, control } = await church();
+      await control('start');
+      await control('pause');
+      await new Promise(resolve => setTimeout(resolve, 8_000));
+      const paused = await read();
+      assert.equal(paused.status, 'paused');
+      assert.equal(paused.ending, undefined, 'the clock is not running, although the limit has passed');
+      await control('stop');
+    }),
+  ]);
 });

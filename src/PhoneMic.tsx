@@ -3,7 +3,12 @@ import { ArrowLeftRight, Mic, MicOff } from 'lucide-react';
 import { messageOf, patch, post, roomPath } from './api';
 import { useRoom, useServiceClock, type RoomHandle } from './room';
 import { useMic, type MicHandle } from './microphone';
-import { captionOf, Dot, LanguageSelect, Mark, Notice, Words } from './ui';
+import { useMicPreview } from './preview';
+import { paragraphsOf } from './captions';
+import { openPlacement, read, write } from './device';
+import { EndingNotice } from './Ending';
+import { RollUp } from './RollUp';
+import { Dot, LanguageSelect, Mark, Meter, Notice } from './ui';
 import { languageName, useI18n } from './i18n';
 import { otherLanguage, type Language, type RoomState } from '../shared/types';
 
@@ -33,8 +38,11 @@ export function PhoneMic({ slug }: { slug: string }) {
 /** The microphone screen, shared by a paired phone and by the person running the service on a phone. */
 export function MicScreen({ room, state, editable = false, corner }: { room: RoomHandle; state: RoomState; editable?: boolean; corner?: React.ReactNode }) {
   const { t } = useI18n();
-  const mic = useMic({ slug: state.slug, deviceId: '', placement: state.settings.micPlacement }, room.send);
+  // The phone itself, or a cable from the sound board plugged into it. Remembered on this phone.
+  const [cable, setCable] = useState(() => (read('gather-phone-input') || (state.settings.micPlacement === 'board' ? 'cable' : 'phone')) === 'cable'), [deviceId, setDevice] = useState(() => read('gather-phone-device'));
+  const mic = useMic({ slug: state.slug, deviceId: cable ? deviceId : '', placement: cable ? 'board' : openPlacement(state.settings) }, room.send);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
+  const preview = useMicPreview(cable && !busy && mic.state === 'off', deviceId, true);
   const wanted = useWanted(state.slug);
   const clock = useServiceClock(room);
 
@@ -53,7 +61,10 @@ export function MicScreen({ room, state, editable = false, corner }: { room: Roo
   const setSource = (language: Language) => { if (language !== state.sourceLanguage) patch(roomPath(state.slug, '/settings'), { sourceLanguage: language }).catch(problem => setError(messageOf(problem))); };
   async function end() { wanted.current = false; mic.stop(); try { await room.control('stop'); } catch (problem) { setError(messageOf(problem)); } }
 
-  const caption = captionOf(state);
+  const chooseInput = (next: boolean) => { write('gather-phone-input', next ? 'cable' : 'phone'); setCable(next); if (next) preview.ask(); };
+  const chooseDevice = (id: string) => { write('gather-phone-device', id); setDevice(id); };
+
+  const paragraphs = paragraphsOf(state.segments, state.live, 3);
   const on = mic.state !== 'off';
   const source = languageName(state.sourceLanguage), target = languageName(state.targetLanguage);
 
@@ -63,7 +74,14 @@ export function MicScreen({ room, state, editable = false, corner }: { room: Roo
       <h1 className="ph-say"><span>{t('speaking')}</span><LanguageSelect label={t('speaking')} value={state.sourceLanguage} onChange={setSource} /><span>{t('roomReads')}</span><LanguageSelect label={t('roomReads')} value={state.targetLanguage} onChange={language => setSource(otherLanguage(language))} /></h1>
       <button className="swap" onClick={() => setSource(state.targetLanguage)}><ArrowLeftRight size={18} />{t('swap')}</button>
     </> : <h1 className="ph-say"><span>{t('speaking')}</span><b className="lang still">{source}</b><span>{t('roomReads')}</span><b className="lang still">{target}</b></h1>}
+    <div className="ph-input">
+      <span>{t('listensTo')}</span>
+      <div className="seg wide">{([[false, t('phoneMic')], [true, t('aCable')]] as const).map(([value, label]) => <button key={label} className={cable === value ? 'on' : ''} aria-pressed={cable === value} onClick={() => chooseInput(value)}>{label}</button>)}</div>
+      {cable && <p className="ph-level"><Meter level={preview.level} />{preview.permission === 'denied' ? t('micBlocked') : preview.tooLoud ? t('tooLoud') : preview.level > 0.04 ? t('hearingYou') : t('waitingSound')}</p>}
+      {cable && preview.inputs.length > 1 && <select aria-label={t('whichInput')} value={preview.inputs.some(input => input.id === deviceId) ? deviceId : ''} onChange={event => chooseDevice(event.target.value)}>{!preview.inputs.some(input => input.id === deviceId) && <option value="">{t('whichInput')}</option>}{preview.inputs.map(input => <option key={input.id} value={input.id}>{input.label}</option>)}</select>}
+    </div>
     {room.replaced && <Notice onClose={room.clearReplaced}>{t('replaced')}</Notice>}
+    {state.endedBy && <Notice>{t(state.endedBy === 'quiet' ? 'endedQuiet' : 'endedLong')}</Notice>}
     {state.status === 'paused' && <p className="ph-note">{t('pausedPhone')}</p>}
     {error && <Notice onClose={() => setError('')}>{error}</Notice>}
     <div className="ph-foot">
@@ -78,6 +96,7 @@ export function MicScreen({ room, state, editable = false, corner }: { room: Roo
   const ring = Math.round(Math.min(1, mic.level * 1.8) * 100) / 100;
   return <main className="ph">
     <div className="ph-bar"><Mark small /><div className={`live-pill ${lost ? 'lost' : ''}`}><Dot on={!lost} />{lost ? t('reconnecting') : <>{t('live')} <span>{clock}</span></>}</div></div>
+    <EndingNotice room={room} state={state} />
     <div className="ph-center">
       <div className={`ring ${lost || mic.muted ? 'lost' : ''}`} style={{ '--level': ring } as React.CSSProperties}><b>{mic.muted ? <MicOff size={44} /> : <Mic size={44} />}</b></div>
       <h1>{title}</h1>
@@ -86,7 +105,7 @@ export function MicScreen({ room, state, editable = false, corner }: { room: Roo
     </div>
     <div className="ph-cap">
       <small><Dot on={!lost && !mic.muted} />{lost ? t('holdingLast') : t('onBigScreenIn', { lang: target })}</small>
-      <p lang={state.targetLanguage}>{caption.current ? <Words text={caption.current} fresh={caption.isLive} lineKey={caption.lineKey} /> : <em>{t('listening')}</em>}</p>
+      {paragraphs.length ? <RollUp paragraphs={paragraphs} lang={state.targetLanguage} /> : <p>{t('listening')}</p>}
     </div>
     <div className="ph-actions">
       <button className="btn solid" onClick={mic.toggleMute}>{mic.muted ? <Mic size={20} /> : <MicOff size={20} />}{mic.muted ? t('unmute') : t('mute')}</button>
